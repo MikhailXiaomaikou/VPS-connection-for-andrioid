@@ -17,7 +17,9 @@ import java.io.BufferedReader;
 import java.io.DataOutputStream;
 import java.io.File;
 import java.io.FileDescriptor;
+import java.io.FilterInputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 
@@ -28,8 +30,38 @@ public final class TunnelService extends VpnService {
     static volatile int state;
     static volatile long since, up, down;
     static volatile String message = "";
+    private static volatile String updateSocket;
     private final Handler main = new Handler(Looper.getMainLooper());
     private Session current;
+
+    static UpdateFeed.Route updateRoute() {
+        // Take one snapshot per operation. Do not switch to direct access
+        // halfway through a VPN request, even if the user disconnects.
+        if (state == OFF) return UpdateFeed::direct;
+        String socketName = updateSocket;
+        return address -> {
+            if (socketName == null) throw new IOException();
+            LocalSocket socket = new LocalSocket();
+            boolean opened = false;
+            try {
+                socket.connect(new LocalSocketAddress(socketName, LocalSocketAddress.Namespace.ABSTRACT));
+                if (socket.getPeerCredentials().getUid() != android.os.Process.myUid())
+                    throw new IOException();
+                socket.setSoTimeout(25000);
+                DataOutputStream out = new DataOutputStream(socket.getOutputStream());
+                out.writeUTF(address);
+                out.flush();
+                InputStream response = socket.getInputStream();
+                if (response.read() != 1) throw new IOException();
+                opened = true;
+                return new FilterInputStream(response) {
+                    @Override public void close() throws IOException { socket.close(); }
+                };
+            } finally {
+                if (!opened) socket.close();
+            }
+        };
+    }
 
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
         if (intent == null || STOP.equals(intent.getAction())) {
@@ -68,6 +100,7 @@ public final class TunnelService extends VpnService {
     }
 
     private void release() {
+        updateSocket = null;
         if (current != null) current.cancel();
         current = null;
         state = OFF;
@@ -76,6 +109,18 @@ public final class TunnelService extends VpnService {
 
     @Override public void onRevoke() { main.post(() -> finish("VPN 授权已撤销，或其他 VPN 已启动。")); }
     @Override public void onDestroy() { release(); super.onDestroy(); }
+
+    static String failureReason(int code) {
+        switch (code) {
+            case -1: return "地址解析失败";
+            case -2: return "证书校验失败";
+            case -3: return "连接被重置";
+            case -4: return "连接超时";
+            case -5: return "无法建立连接";
+            case -6: return "连接提前关闭";
+            default: return "两个检测站点均未连通";
+        }
+    }
 
     private final class Session extends Thread {
         final int index;
@@ -110,8 +155,9 @@ public final class TunnelService extends VpnService {
             else update(RECONNECTING, path.name + "  ·  正在重新连接节点");
         }
 
-        private void started(Uplink.Path initial) {
+        private void started(Uplink.Path initial, String address) {
             if (current != this) return;
+            updateSocket = address;
             ready = true;
             since = SystemClock.elapsedRealtime();
             if (initial != uplink.path || initial.offline) networkChanged();
@@ -122,7 +168,7 @@ public final class TunnelService extends VpnService {
             Uplink.Path path = uplink.path;
             if (current != this || !ready || path.offline || path.generation != generation) return;
             if (delay > 0) update(ONLINE, path.name + "  ·  节点检测通过  ·  " + delay + " ms");
-            else update(UNVERIFIED, path.name + "  ·  两个检测站点均未连通，正在重试");
+            else update(UNVERIFIED, path.name + "  ·  " + failureReason(delay) + "，正在重试");
         }
 
         @Override public void run() {
@@ -186,7 +232,7 @@ public final class TunnelService extends VpnService {
                             error = "内核无法接管 VPN，请重新连接。";
                             break;
                         } else if (line.equals("READY")) {
-                            main.post(() -> started(initial));
+                            main.post(() -> started(initial, address));
                         } else if (line.startsWith("PROBE ")) {
                             String[] fields = line.split(" ");
                             long generation = Long.parseLong(fields[1]);

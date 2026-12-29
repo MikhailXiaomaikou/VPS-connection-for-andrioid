@@ -37,7 +37,7 @@ final class AppUpdates {
     private Future<?> task;
 
     AppUpdates(Activity activity, TextView action, TextView banner) {
-        this(activity, action, banner, UpdateFeed::fetch);
+        this(activity, action, banner, () -> UpdateFeed.fetch(TunnelService.updateRoute()));
     }
 
     AppUpdates(Activity activity, TextView action, TextView banner, FeedSource source) {
@@ -101,7 +101,7 @@ final class AppUpdates {
         auto.setOnCheckedChangeListener((v, enabled) -> prefs.edit().putBoolean("auto", enabled).apply());
         int pad = Math.round(24 * activity.getResources().getDisplayMetrics().density);
         auto.setPadding(pad, pad / 2, pad, pad / 2);
-        String info = "当前版本 " + version + "。每 24 小时最多自动检查一次，可随时手动检查。只访问 GitHub，不上传节点或订阅。";
+        String info = "当前版本 " + version + "。每 24 小时最多自动检查一次，可随时手动检查。\n\n开启 VPN 时经当前节点访问 GitHub，断开时直连。不会上传节点或订阅。";
         AlertDialog.Builder dialog = new AlertDialog.Builder(activity).setView(auto)
                 .setTitle(next == null ? "版本更新" : "云渡 " + next.name + " 可用")
                 .setNegativeButton("关闭", null);
@@ -110,7 +110,7 @@ final class AppUpdates {
             dialog.setPositiveButton("立即检查", (d, i) -> check(true))
                     .setNeutralButton("GitHub", (d, i) -> releases());
         } else {
-            info = String.format(Locale.ROOT, "GitHub  ·  %s  ·  %.1f MB\n安装时 VPN 会中断，建议先断开。\n\n",
+            info = String.format(Locale.ROOT, "GitHub  ·  %s  ·  %.1f MB\n可保持 VPN 下载，安装时连接会中断。\n\n",
                     shown.abi, shown.size / 1048576.0) + info;
             dialog.setPositiveButton(ready == shown ? "安装更新" : "下载更新", (d, i) -> {
                 // A background check can finish while this dialog is open.
@@ -244,7 +244,9 @@ final class AppUpdates {
 
     private void problem(String reason) {
         new AlertDialog.Builder(activity).setTitle("更新未完成")
-                .setMessage(reason + "\n也可以在浏览器中打开 GitHub 发布页。")
+                .setMessage(reason + (TunnelService.state == TunnelService.OFF
+                        ? "\n直连受限时，先连接可用节点再重试。" : "\n请确认当前节点可用，或切换节点后重试。")
+                        + "\n也可以在浏览器中打开 GitHub 发布页。")
                 .setPositiveButton("查看发布页", (d, i) -> releases())
                 .setNegativeButton("关闭", null).show();
     }

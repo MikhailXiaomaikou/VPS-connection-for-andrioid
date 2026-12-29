@@ -1,6 +1,7 @@
 package dev.vpslink;
 
 import java.io.ByteArrayOutputStream;
+import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InterruptedIOException;
@@ -18,6 +19,8 @@ final class UpdateFeed {
     private static final String PROJECT = "https://github.com/" + REPO;
     static final String RELEASES = PROJECT + "/releases/latest";
     static final String LATEST = RAW + "/main/updates.txt";
+    private static final String CONTENTS = "https://api.github.com/repos/" + REPO + "/contents/";
+    static final String API = CONTENTS + "updates.txt?ref=main";
     static final int MAX_FEED = 1024;
     private static final int MAX_APK = 100 * 1024 * 1024;
     private static final long DAY = 24 * 60 * 60 * 1000L;
@@ -28,7 +31,7 @@ final class UpdateFeed {
 
     static final class Release {
         final int code, size;
-        final String name, abi, hash, url;
+        final String name, abi, hash, url, alternate;
 
         private Release(int code, String name, String abi, int size, String hash, String source) {
             this.code = code;
@@ -39,6 +42,8 @@ final class UpdateFeed {
             String base = source.equals("tag") ? RAW + "/refs/tags/v" + name + "/dist/"
                     : PROJECT + "/releases/download/v" + name + "/";
             url = base + "VPSLink-" + abi + ".apk";
+            alternate = source.equals("tag")
+                    ? CONTENTS + "dist/VPSLink-" + abi + ".apk?ref=v" + name : null;
         }
     }
 
@@ -74,12 +79,16 @@ final class UpdateFeed {
         String host = url.getHost();
         return "https".equals(url.getProtocol()) && url.getUserInfo() == null
                 && (url.getPort() == -1 || url.getPort() == 443)
-                && ("raw.githubusercontent.com".equals(host) || "github.com".equals(host)
+                && ("raw.githubusercontent.com".equals(host) || "github.com".equals(host) || "api.github.com".equals(host)
                     || "release-assets.githubusercontent.com".equals(host)
                     || "objects.githubusercontent.com".equals(host));
     }
 
-    private static HttpsURLConnection open(String address) throws IOException {
+    interface Route {
+        InputStream open(String address) throws IOException;
+    }
+
+    static InputStream direct(String address) throws IOException {
         URL url = new URL(address);
         for (int i = 0; i <= 3; i++) {
             if (!trusted(url)) throw new Invalid();
@@ -90,12 +99,19 @@ final class UpdateFeed {
             connection.setReadTimeout(15000);
             connection.setRequestProperty("User-Agent", "VPSLink-Android");
             connection.setRequestProperty("Accept-Encoding", "identity");
+            if (address.startsWith(CONTENTS)) connection.setRequestProperty("Accept", "application/vnd.github.raw+json");
             boolean ok = false;
             try {
                 int status = connection.getResponseCode();
                 if (status == 200) {
+                    InputStream stream = connection.getInputStream();
                     ok = true;
-                    return connection;
+                    return new FilterInputStream(stream) {
+                        @Override public void close() throws IOException {
+                            try { super.close(); }
+                            finally { connection.disconnect(); }
+                        }
+                    };
                 }
                 String location = connection.getHeaderField("Location");
                 if (location == null || (status != 301 && status != 302 && status != 303
@@ -109,11 +125,20 @@ final class UpdateFeed {
     }
 
     static String fetch() throws IOException {
-        HttpsURLConnection connection = open(LATEST);
-        try (InputStream in = connection.getInputStream()) {
+        return fetch(UpdateFeed::direct);
+    }
+
+    static String fetch(Route route) throws IOException {
+        try (InputStream in = route.open(LATEST)) {
             return readFeed(in);
-        } finally {
-            connection.disconnect();
+        } catch (Invalid badFeed) {
+            throw badFeed;
+        } catch (IOException unreachable) {
+            if (Thread.currentThread().isInterrupted()) throw unreachable;
+        }
+        // The official Contents API also works without the raw content domain.
+        try (InputStream in = route.open(API)) {
+            return readFeed(in);
         }
     }
 
@@ -131,13 +156,23 @@ final class UpdateFeed {
     interface Progress { void changed(int percent) throws InterruptedIOException; }
 
     static void download(Release release, OutputStream out, Progress progress) throws IOException {
-        HttpsURLConnection connection = open(release.url);
-        try (InputStream in = connection.getInputStream()) {
-            long length = connection.getContentLengthLong();
-            if (length >= 0 && length != release.size) throw new Invalid();
+        download(release, out, progress, UpdateFeed::direct);
+    }
+
+    static void download(Release release, OutputStream out, Progress progress, Route route) throws IOException {
+        try (InputStream in = openApk(release, route)) {
             copyVerified(release, in, out, progress);
-        } finally {
-            connection.disconnect();
+        }
+    }
+
+    private static InputStream openApk(Release release, Route route) throws IOException {
+        try {
+            return route.open(release.url);
+        } catch (IOException unavailable) {
+            // Only before accepting any payload. Never retry an integrity failure.
+            if (release.alternate == null || unavailable instanceof Invalid
+                    || Thread.currentThread().isInterrupted()) throw unavailable;
+            return route.open(release.alternate);
         }
     }
 

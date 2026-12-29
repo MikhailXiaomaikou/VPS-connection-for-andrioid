@@ -139,6 +139,9 @@ public final class MainActivity extends Activity {
         add(body,hero,FILL,WRAP,14,0);
 
         error = label("",14,0xffa04914,false);
+        error.setOnClickListener(v -> {
+            if (state == UNVERIFIED) diagnosis();
+        });
         error.setVisibility(View.GONE);
         add(body,error,FILL,WRAP,12,0);
         LinearLayout heading = column(false);
@@ -204,8 +207,11 @@ public final class MainActivity extends Activity {
         status.setText(states[state]);
         detail.setText(active ? (state == STARTING ? "点击电源键取消" : message)
                 : busy ? "正在读取配置…" : empty ? "请先导入 Clash 配置" : "点击电源键连接");
-        error.setText(message);
-        error.setVisibility(!active && !message.isEmpty() ? View.VISIBLE : View.GONE);
+        boolean failed = state == UNVERIFIED;
+        error.setText(failed ? "无法上网？排查连接  ›" : message);
+        error.setClickable(failed);
+        error.setMinHeight(failed ? dp(48) : 0);
+        error.setVisibility(failed || (!active && !message.isEmpty()) ? View.VISIBLE : View.GONE);
         long t = since == 0 ? 0 : (SystemClock.elapsedRealtime()-since)/1000;
         elapsed.setText(String.format(Locale.ROOT,"%02d:%02d:%02d",t/3600,t/60%60,t%60));
         upload.setText(size(up));
@@ -225,6 +231,14 @@ public final class MainActivity extends Activity {
     @Override protected void onResume() { super.onResume(); refresh.run(); updates.resume(); }
     @Override protected void onPause() { updates.pause(); timer.removeCallbacks(refresh); super.onPause(); }
     @Override protected void onDestroy() { updates.destroy(); super.onDestroy(); }
+
+    private void diagnosis() {
+        new AlertDialog.Builder(this).setTitle("排查连接")
+                .setMessage(message + "\n\n两次检测均未通过，VPN 仍在运行。若网页能打开，可先核对出口 IP，检测站点可能暂时不可用。"
+                        + "\n\n若网页打不开，先断开 VPN，用移动数据确认能正常上网，再试同一节点。"
+                        + "\n\n若只在流量下失败，可断开后点「当前节点」换另一条线路对比。运营商路由、网络过滤（GFW）或服务器设置都可能导致超时或重置，单凭检测无法确定原因。")
+                .setPositiveButton("知道了", null).show();
+    }
 
     private void toast(String text) { Toast.makeText(this,text,Toast.LENGTH_SHORT).show(); }
 

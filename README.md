@@ -2,7 +2,7 @@
 
 云渡将 Clash 配置里的一个节点接入 Android 系统 VPN。适用于已经有可用 Clash 节点或订阅的用户。手机无需 root。只有 SSH 登录信息时，需先在服务器上提供兼容的代理服务。
 
-**[下载最新版安卓安装包](https://github.com/MikhailXiaomaikou/VPS-connection-for-andrioid/releases/latest)**。大多数手机选 ARM64。首次从 1.0 或 1.1 升级时，打开下载的 APK 直接覆盖安装，保留原有节点。请先断开 VPN，避免更新时中断正在进行的工作。
+**[下载最新版安卓安装包](https://github.com/MikhailXiaomaikou/VPS-connection-for-andrioid/releases/latest)**。大多数手机选 ARM64。打开下载的 APK 直接覆盖安装，保留原有节点。可保持 VPN 下载，安装前请保存正在进行的工作，覆盖安装时 VPN 会中断。
 
 ## 随 GitHub 更新
 
@@ -12,7 +12,9 @@
 
 手机读取本仓库 `main` 上的 [updates.txt](updates.txt)。启用自动发布后，推送到 `main` 会触发构建。发布流程核对安装包并更新清单后，手机才能看到新版。应用根据本机架构选择安装包，固定从本项目的版本标签或 GitHub Release 下载，校验大小、SHA-256、包名、版本、系统兼容性、内核架构及签名证书。版本号没有增加或校验不通过时停止安装。
 
-检查时只访问 GitHub，不上传节点、订阅或剪贴板。GitHub 会看到网络出口地址。云渡自身在 VPN 隧道外，若直连 GitHub 失败，可通过浏览器打开上方发布页下载。自动检查失败时不会影响现有节点和 VPN。
+从 **1.4** 开始，VPN 运行时，检查版本和下载 APK 都经当前节点访问 GitHub，域名交给代理处理。若节点不可用，请切换节点后重试。断开 VPN 后发起的检查或下载使用直连。主地址 `raw.githubusercontent.com` 连接失败时改用 GitHub 官方 API 读取清单和标签中的安装包。GitHub Release 附件仍从发布页下载。全程使用 HTTPS，大小、摘要或签名不符时会停止安装。
+
+检查只访问 GitHub，不上传节点、订阅或剪贴板。GitHub 会看到访问它的网络出口地址。自动检查失败时不会影响现有节点和 VPN。**1.2 和 1.3** 的内置更新只支持直连。直连受限时，可先连上可用节点，再用手机浏览器打开上方发布页下载 1.4 或更新版本。
 
 ## 从 Clash Verge 迁移
 
@@ -28,7 +30,9 @@
 
 从 1.3 开始，切网时保留系统 VPN，关闭旧网络连接，重新绑定到当前网络，再经节点检测。没有可用网络时显示「等待网络」，恢复后显示「正在重连」。原来已打开的网页可能需要刷新。
 
-若持续「待验证」且网页打不开，先断开 VPN，用移动数据确认手机本身可以上网，再用同一节点直接连接。如果只有一个节点在移动数据下失败，可切换另一个节点对比。若网页能打开但仍显示「待验证」，请检查实际出口 IP，检测站点可能暂时不可用。
+从 1.4 开始，两次检测出现同类错误时，界面会提示地址解析失败、证书校验失败、连接重置、超时等。点「排查连接」可查看处理建议。若网页能打开但仍显示「待验证」，请检查实际出口 IP，检测站点可能暂时不可用。
+
+若持续「待验证」且网页打不开，先断开 VPN，用移动数据确认手机本身可以上网，再用同一节点直接连接。如果只有一个节点在移动数据下失败，可切换另一个节点对比。运营商路由、网络过滤（包括 GFW）、服务器防火墙或节点配置问题可能有相同表现。切网重连不能保证被阻断的服务器恢复可达，应用不会自动把流量切到其他节点。
 
 ## 直接复制文字
 
@@ -59,7 +63,7 @@ adb install -r build/VPSLink-arm64-v8a.apk
 
 使用 x86_64 Android 模拟器时，运行 `./build.sh x86_64`。构建和测试时脚本在临时目录为 sing-tun v0.4.30 应用 [启动顺序修复](core/sing-tun-startup.patch)，防止首个数据包先于协议处理器到达。原 Go 模块缓存保持不变。
 
-Java 测试位于 `tests/`，会在 Linux 上编译内核，验证剪贴板文字样例、分享链接转换和配置往返。Linux 集成测试用本地 SOCKS5 服务和 Unix 数据报套接字模拟网络与 TUN 设备，覆盖检测站点故障、断网、恢复及切网后的 DNS 和双向数据。可运行 `VPSLINK_RACE=true ./build.sh test` 检查并发问题。真机验收请分别测试导入、Wi-Fi 与移动数据双向切换、后台运行、退出后恢复网络及真实节点的出口。
+Java 测试位于 `tests/`，会在 Linux 上编译内核，验证剪贴板文字样例、分享链接转换和配置往返。Linux 集成测试用本地 SOCKS5、Shadowsocks 和 Unix 数据报套接字模拟网络与 TUN 设备，覆盖检测站点故障、断网、恢复及切网后的 DNS 和双向数据。另用本地 HTTPS 服务验证 GitHub 更新请求经节点发出。可运行 `VPSLINK_RACE=true ./build.sh test` 检查并发问题。真机验收请分别测试导入、Wi-Fi 与移动数据双向切换、后台运行、退出后恢复网络及真实节点的出口。
 
 更新测试涵盖检查频率、版本格式、架构、重定向域名、下载完整性和取消。运行上面的测试及 ARM64 构建后，另可安装 Maven 3.9、unzip，执行 `tests/android/run.sh`，在 Robolectric 的 Android 11 环境测试界面、更新提示、授权流程和包校验。测试使用临时密钥与模拟系统信息，不访问真实节点。
 
@@ -97,9 +101,10 @@ tag="v$(awk 'NR==1 {print $2}' updates.txt)"
 git push --atomic origin HEAD:refs/heads/main "refs/tags/$tag"
 gh release create "$tag" --verify-tag --title "云渡 $tag" --notes-file build/release-notes.md
 java -cp build/tests dev.vpslink.UpdateFeedTest --live
+java -cp build/tests dev.vpslink.UpdateFeedTest --live-api
 ```
 
-GitHub 的原始文件服务可能会缓存几分钟。若在线核对仍读到旧清单，稍后重新核对即可。不要覆盖已发布的同名标签。发布修正时请提高版本号。
+`--live-api` 模拟原始文件域名不可用，验证 GitHub 官方备用地址。GitHub 的原始文件服务可能会缓存几分钟。若在线核对仍读到旧清单，稍后重新核对即可。不要覆盖已发布的同名标签。发布修正时请提高版本号。
 
 ## 源码及许可
 

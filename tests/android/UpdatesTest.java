@@ -126,6 +126,43 @@ public class UpdatesTest {
         assertNull(shadowOf(app).getNextStartedActivity());
         controller.destroy();
     }
+    @Test public void waitingForVpnDoesNotFallBackToDirect() throws Exception {
+        int previous = TunnelService.state;
+        try {
+            TunnelService.state = TunnelService.STARTING;
+            UpdateFeed.Route route = TunnelService.updateRoute();
+            TunnelService.state = TunnelService.OFF;
+            try {
+                route.open(UpdateFeed.LATEST);
+                fail("Do not switch an in-flight check to a direct connection");
+            } catch (IOException expected) { }
+        } finally {
+            TunnelService.state = previous;
+        }
+    }
+    @Test public void networkDiagnosisAndRecovery() {
+        int previous = TunnelService.state;
+        String message = TunnelService.message;
+        try {
+            assertEquals("连接超时", TunnelService.failureReason(-4));
+            assertEquals("连接被重置", TunnelService.failureReason(-3));
+            assertEquals("地址解析失败", TunnelService.failureReason(-1));
+            TunnelService.state = TunnelService.UNVERIFIED;
+            TunnelService.message = "移动数据  ·  连接超时，正在重试";
+            ReflectionHelpers.callInstanceMethod(app,"render");
+            TextView help = getField(app,"error");
+            assertEquals(View.VISIBLE, help.getVisibility());
+            assertTrue(help.performClick());
+            assertTrue(shadowOf(dialog()).getMessage().toString().contains("移动数据"));
+            click(dialog(), -1);
+            TunnelService.state = TunnelService.ONLINE;
+            ReflectionHelpers.callInstanceMethod(app,"render");
+            assertEquals(View.GONE, help.getVisibility());
+        } finally {
+            TunnelService.state = previous;
+            TunnelService.message = message;
+        }
+    }
     @Test public void cachedNewVersionAndPreference() {
         assertEquals(View.VISIBLE,banner.getVisibility());
         assertTrue(banner.getText().toString().contains("99.0"));

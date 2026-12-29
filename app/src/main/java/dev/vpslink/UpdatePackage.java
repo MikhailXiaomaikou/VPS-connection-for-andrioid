@@ -46,7 +46,7 @@ final class UpdatePackage {
         File tmp = new File(context.getCacheDir(), "VPSLink-part.apk");
         try {
             try (FileOutputStream out = new FileOutputStream(tmp)) {
-                UpdateFeed.download(release, out, progress);
+                UpdateFeed.download(release, out, progress, TunnelService.updateRoute());
             }
             verify(context, tmp, release);
             if (Thread.currentThread().isInterrupted()) throw new InterruptedIOException();

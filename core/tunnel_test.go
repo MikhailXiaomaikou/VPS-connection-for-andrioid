@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"strings"
 	"syscall"
 	"testing"
@@ -24,6 +25,7 @@ import (
 	"github.com/metacubex/gvisor/pkg/tcpip/network/ipv4"
 	"github.com/metacubex/gvisor/pkg/tcpip/stack"
 	C "github.com/metacubex/mihomo/constant"
+	ss "github.com/metacubex/mihomo/transport/shadowsocks/core"
 	"github.com/metacubex/mihomo/transport/socks5"
 	tun "github.com/metacubex/sing-tun"
 	"github.com/miekg/dns"
@@ -57,21 +59,28 @@ func controlConn(t *testing.T, fd *os.File) *net.UnixConn {
 	return conn.(*net.UnixConn)
 }
 
-// Respond within the mock SOCKS5 node. Neither example.org nor vpslink.test
+// Respond within a local mock node. Neither example.org nor vpslink.test
 // is ever resolved or contacted using the host network.
-func serveRequest(listener net.Listener, host, method string) error {
+func serveRequest(listener net.Listener, host, method string, cipher ss.Cipher) error {
 	c, err := listener.Accept()
 	if err != nil {
 		return err
 	}
 	defer c.Close()
 	c.SetDeadline(time.Now().Add(5 * time.Second))
-	addr, cmd, _, err := socks5.ServerHandshake(c, nil)
-	if err != nil {
-		return err
+	var addr socks5.Addr
+	if cipher == nil {
+		var cmd socks5.Command
+		addr, cmd, _, err = socks5.ServerHandshake(c, nil)
+		if err == nil && cmd != socks5.CmdConnect {
+			return fmt.Errorf("unexpected SOCKS command %d", cmd)
+		}
+	} else {
+		c = cipher.StreamConn(c)
+		addr, err = socks5.ReadAddr(c, make([]byte, socks5.MaxAddrLen))
 	}
-	if cmd != socks5.CmdConnect || addr.String() != host+":80" {
-		return fmt.Errorf("unexpected SOCKS command %d to %s", cmd, addr)
+	if err != nil || addr.String() != host+":80" {
+		return fmt.Errorf("unexpected proxy destination %s (%v)", addr, err)
 	}
 	req, err := http.ReadRequest(bufio.NewReader(c))
 	if err != nil {
@@ -164,6 +173,28 @@ func checkTunnel(t *testing.T, device *os.File) {
 }
 
 func TestTunnel(t *testing.T) {
+	// Mihomo keeps global TUN state even after Shutdown. Match Android,
+	// which launches a fresh core for each VPN session.
+	if protocol := os.Getenv("VPSLINK_TEST_PROTOCOL"); protocol != "" {
+		testTunnel(t, protocol == "Shadowsocks")
+		return
+	}
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, protocol := range []string{"SOCKS5", "Shadowsocks"} {
+		t.Run(protocol, func(t *testing.T) {
+			cmd := exec.CommandContext(t.Context(), self, "-test.run=^TestTunnel$", "-test.timeout=30s")
+			cmd.Env = append(os.Environ(), "VPSLINK_TEST_PROTOCOL="+protocol)
+			if output, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("%v: %s", err, output)
+			}
+		})
+	}
+}
+
+func testTunnel(t *testing.T, shadowsocks bool) {
 	home := t.TempDir()
 	t.Chdir(home)
 	defer C.SetHomeDir(C.Path.HomeDir())
@@ -173,6 +204,16 @@ func TestTunnel(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer proxy.Close()
+	port := proxy.Addr().(*net.TCPAddr).Port
+	var cipher ss.Cipher
+	node := fmt.Sprintf(`{"name":"Test","type":"socks5","server":"127.0.0.1","port":%d}`, port)
+	if shadowsocks {
+		cipher, err = ss.PickCipher("aes-256-gcm", nil, "test-only")
+		if err != nil {
+			t.Fatal(err)
+		}
+		node = fmt.Sprintf(`{"name":"Test","type":"ss","server":"127.0.0.1","port":%d,"cipher":"aes-256-gcm","password":"test-only"}`, port)
+	}
 	requests := make(chan error, 2)
 	go func() {
 		for range 2 {
@@ -183,11 +224,11 @@ func TestTunnel(t *testing.T) {
 				return
 			}
 			bad.Close()
-			if err := serveRequest(proxy, "example.org", "HEAD"); err != nil {
+			if err := serveRequest(proxy, "example.org", "HEAD", cipher); err != nil {
 				requests <- err
 				return
 			}
-			requests <- serveRequest(proxy, "vpslink.test", "GET")
+			requests <- serveRequest(proxy, "vpslink.test", "GET", cipher)
 		}
 	}()
 
@@ -200,14 +241,13 @@ func TestTunnel(t *testing.T) {
 	done := make(chan error, 1)
 	go func() {
 		defer child.Close()
-		done <- run(child, "http://unavailable.test/", "http://example.org/")
+		done <- run(child, nil, "http://unavailable.test/", "http://example.org/")
 	}()
 
 	if _, _, err := control.WriteMsgUnix([]byte{'T'}, syscall.UnixRights(int(fd.Fd())), nil); err != nil {
 		t.Fatal(err)
 	}
 	fd.Close()
-	node := fmt.Sprintf(`{"name":"Test","type":"socks5","server":"127.0.0.1","port":%d}`, proxy.Addr().(*net.TCPAddr).Port)
 	if err := binary.Write(control, binary.BigEndian, uint32(len(node))); err != nil {
 		t.Fatal(err)
 	}

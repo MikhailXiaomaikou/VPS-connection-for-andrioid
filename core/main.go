@@ -44,15 +44,16 @@ func main() {
 		os.Exit(1)
 	}
 	fmt.Println("LISTEN")
+	defer server.Close()
 	server.SetDeadline(time.Now().Add(20 * time.Second))
 	conn, err := server.AcceptUnix()
-	server.Close()
 	if err != nil {
 		os.Exit(1)
 	}
 	defer conn.Close()
 	if sameUser(conn) {
-		run(conn, "https://www.gstatic.com/generate_204", "https://cp.cloudflare.com/generate_204")
+		server.SetDeadline(time.Time{})
+		run(conn, server, "https://www.gstatic.com/generate_204", "https://cp.cloudflare.com/generate_204")
 	}
 }
 
@@ -117,7 +118,7 @@ func configuration(data []byte, fd int) (*config.Config, error) {
 	return config.ParseRawConfig(raw)
 }
 
-func run(conn *net.UnixConn, probeURLs ...string) error {
+func run(conn *net.UnixConn, server *net.UnixListener, probeURLs ...string) error {
 	conn.SetDeadline(time.Now().Add(12 * time.Second))
 	fd, err := receive(conn)
 	if err != nil {
@@ -151,5 +152,5 @@ func run(conn *net.UnixConn, probeURLs ...string) error {
 	if _, err = fmt.Fprintln(conn, "READY"); err != nil {
 		return err
 	}
-	return monitor(conn, cfg, data, path, probeURLs)
+	return monitor(conn, server, cfg, data, path, probeURLs)
 }
