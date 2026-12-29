@@ -29,6 +29,7 @@ import org.robolectric.annotation.Config;
 import org.robolectric.shadows.ShadowAlertDialog;
 import org.robolectric.shadows.ShadowNetwork;
 import org.robolectric.shadows.ShadowNetworkCapabilities;
+import org.robolectric.shadows.ShadowSystemClock;
 import org.robolectric.util.ReflectionHelpers;
 
 import static android.net.NetworkCapabilities.*;
@@ -138,22 +139,71 @@ public class PhoneDiagnosisTest {
         assertTrue(test.text(cell).contains("网络已切换"));
     }
 
-    @Test public void combinedReportUsesFreshNodeOnly() throws Exception {
+    private AlertDialog waitingForNode() throws Exception {
         TunnelService.state = TunnelService.UNVERIFIED;
-        Diagnostics.Result failure = Diagnostics.Result.parse("PROBE 8 -4 4 1 -4 0 0 5001 2 -4 225 0 10228");
-        TunnelService.latestReport = new Diagnostics(failure, "移动数据", Uplink.Validation.VALIDATED, "ss", false);
+        TunnelService.inspecting = true;
+        TunnelService.latestReport = TunnelService.lastFailure = new Diagnostics(Diagnostics.Result.parse(
+                "PROBE 8 -4 4 1 -4 0 0 15001 1 -4 0 0 13502"),
+                "移动数据", Uplink.Validation.VALIDATED, "hysteria2", false);
         AlertDialog d = open();
         d.getButton(-2).performClick();
         Future<?> task = ReflectionHelpers.getField(app, "phoneTask");
         task.get(3, TimeUnit.SECONDS);
         shadowOf(Looper.getMainLooper()).idle();
-        assertTrue(copy(d).contains("上次节点检测"));
-        assertFalse(copy(d).contains("百度直连有响应，节点检测未通过"));
+        assertFalse(d.getButton(-2).isEnabled());
+        assertFalse(d.getButton(-3).isEnabled());
+        String pending = shadowOf(d).getMessage().toString();
+        assertTrue(pending.contains("百度直连成功"));
+        assertTrue(pending.contains("正在检测节点"));
+        assertFalse(pending.contains("15001 ms"));
+        return d;
+    }
+
+    @Test public void combinedReportUsesFreshNodeOnly() throws Exception {
+        AlertDialog d = waitingForNode();
+        Diagnostics.Result failure = Diagnostics.Result.parse("PROBE 8 -4 4 1 -4 0 0 5001 2 -4 225 0 10228");
         TunnelService.latestReport = new Diagnostics(failure, "移动数据", Uplink.Validation.VALIDATED, "ss", false);
+        TunnelService.inspecting = false;
+        ReflectionHelpers.callInstanceMethod(app, "refreshDiagnosis");
+        assertTrue(d.getButton(-2).isEnabled());
         String both = copy(d);
         assertTrue(both.contains("百度直连有响应，节点检测未通过"));
         assertTrue(both.contains("本次节点检测"));
         assertTrue(both.contains("225 ms"));
+        assertFalse(both.contains("15001 ms"));
+        TunnelService.latestReport = TunnelService.lastFailure;
+        assertEquals(both, copy(d));
+    }
+
+    @Test public void disconnectWhileWaitingKeepsOnlyDirectResult() throws Exception {
+        AlertDialog d = waitingForNode();
+        TunnelService.state = TunnelService.OFF;
+        ReflectionHelpers.callInstanceMethod(app, "refreshDiagnosis");
+        String report = copy(d);
+        assertTrue(report.contains("百度直连成功"));
+        assertTrue(report.contains("云渡未连接"));
+        assertFalse(report.contains("15001 ms"));
+    }
+
+    @Test public void networkChangeCancelsCombinedCheck() throws Exception {
+        AlertDialog d = waitingForNode();
+        shadowOf(cm).setActiveNetworkInfo(null);
+        ReflectionHelpers.callInstanceMethod(app, "refreshDiagnosis");
+        assertTrue(d.getButton(-2).isEnabled());
+        String report = copy(d);
+        assertTrue(report.contains("网络已切换"));
+        assertFalse(report.contains("百度直连成功"));
+        assertFalse(report.contains("15001 ms"));
+    }
+
+    @Test public void lostNodeResultNeverBlocksCopyForever() throws Exception {
+        AlertDialog d = waitingForNode();
+        ShadowSystemClock.advanceBy(71, TimeUnit.SECONDS);
+        ReflectionHelpers.callInstanceMethod(app, "refreshDiagnosis");
+        assertTrue(d.getButton(-2).isEnabled());
+        String report = copy(d);
+        assertTrue(report.contains("未收到本次节点检测结果"));
+        assertFalse(report.contains("15001 ms"));
     }
 
     @Test public void helpExportsOnlyTheFixedWindowsBatchFile() throws Exception {

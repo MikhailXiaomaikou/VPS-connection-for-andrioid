@@ -4,6 +4,7 @@ package main
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -40,6 +41,12 @@ type quicSample struct {
 	sent, received, lost uint64
 }
 
+// The token is local to one pending Hysteria2 offer. It is never serialized.
+// Read the counters once for the pair, not as two independent web failures.
+type setupObserver interface {
+	QUICSetup() (token any, attempts int, sent, received, bytes uint64, complete bool)
+}
+
 func observeQUIC(observer quicObserver, sample *quicSample) func() {
 	_, tx, rx, lost := observer.QUICStats()
 	return func() {
@@ -58,6 +65,7 @@ type measurement struct {
 	stage, code            int
 	nodeMS, tlsMS, totalMS int
 	quic                   quicSample
+	setup                  setupObserver
 }
 
 type probeResult struct {
@@ -70,6 +78,18 @@ func (r probeResult) line() string {
 	s := fmt.Sprintf("PROBE %d %d %d", r.generation, r.delay, r.address)
 	for _, m := range r.sites {
 		s += fmt.Sprintf(" %d %d %d %d %d", m.stage, m.code, m.nodeMS, m.tlsMS, m.totalMS)
+	}
+	a, b := r.sites[0], r.sites[1]
+	if r.delay == -4 && a.setup != nil && b.setup != nil {
+		first, _, _, _, _, _ := a.setup.QUICSetup()
+		second, attempts, sent, received, bytes, complete := b.setup.QUICSetup()
+		if first != nil && first == second && attempts >= 1 && attempts <= 2 {
+			done := 0
+			if complete {
+				done = 1
+			}
+			s += fmt.Sprintf(" %d %d %d %d %d", attempts, sent, received, bytes, done)
+		}
 	}
 	if r.sites[0].quic.rttMS > 0 || r.sites[1].quic.rttMS > 0 {
 		for _, m := range r.sites {
@@ -115,6 +135,9 @@ func measure(ctx context.Context, proxy C.Proxy, address string, dialLimit time.
 	stopDial()
 	if err != nil {
 		m.code = failure(err)
+		if m.code == -4 && proxy.Type() == C.Hysteria2 {
+			errors.As(err, &m.setup)
+		}
 		return
 	}
 	defer stream.Close()

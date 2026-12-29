@@ -1,20 +1,146 @@
 --- hysteria2/client.go
 +++ hysteria2/client.go
-@@ -592 +592,2 @@
--		destination: destination,
+@@ -228,6 +228 @@
+-		select {
+-		case <-pending.done:
+-			return pending.conn, pending.err
+-		case <-ctx.Done():
+-			return nil, ctx.Err()
+-		}
++		return pending.wait(ctx)
+@@ -252,8 +247,2 @@
+-	go c.completeOffer(pending, offerCtx)
+-
+-	select {
+-	case <-pending.done:
+-		return pending.conn, pending.err
+-	case <-ctx.Done():
+-		return nil, ctx.Err()
+-	}
++	go c.completeOffer(pending, pending.stats.WithContext(offerCtx))
++	return pending.wait(ctx)
+@@ -265,0 +255,3 @@
++	if err == nil {
++		pending.stats.Stop()
++	}
+@@ -515 +507 @@
+-	packetConn, quicConn, err := c.quicDialer.DialContext(ctx, serverAddr.String(), packetDialer, c.tlsConfig, c.quicConfig, true)
++	packetConn, quicConn, err := c.dialNode(ctx, packetDialer, serverAddr)
+@@ -591,0 +584 @@
 +		session:     conn.quicConn,
-+		destination: destination,
-@@ -699 +700,2 @@
--type clientConn struct {
-+type clientConn struct {
+@@ -648,0 +642 @@
++	stats     quic.DialStats
+@@ -699,0 +694 @@
 +	session *quic.Conn
-@@ -706 +708,8 @@
--func (c *clientConn) NeedHandshake() bool {
+@@ -703,0 +699,7 @@
++}
++
 +// Restrict observers to aggregate path measurements for the session that
 +// owns this stream. Do not expose the transport or its addresses.
 +func (c *clientConn) QUICStats() (time.Duration, uint64, uint64, uint64) {
 +	s := c.session.ConnectionStats()
 +	return s.SmoothedRTT, s.PacketsSent, s.PacketsReceived, s.PacketsLost
+--- /dev/null
++++ hysteria2/mobile.go
+@@ -0,0 +1,101 @@
++package hysteria2
++
++import (
++	"context"
++	"errors"
++	"net"
++	"net/netip"
++	"time"
++
++	"github.com/metacubex/quic-go"
++	qtls "github.com/metacubex/sing-quic"
++	M "github.com/metacubex/sing/common/metadata"
++)
++
++type setupError struct {
++	error
++	stats *quic.DialStats
 +}
 +
-+func (c *clientConn) NeedHandshake() bool {
++func (e *setupError) Unwrap() error { return e.error }
++
++// The opaque identity lets two waiters recognize the same shared offer.
++// No connection, payload or server address is included in a report.
++func (e *setupError) QUICSetup() (any, int, uint64, uint64, uint64, bool) {
++	n, sent, received, bytes, complete := e.stats.Snapshot()
++	return e.stats, n, sent, received, bytes, complete
++}
++
++func (p *clientOffer) wait(ctx context.Context) (*clientQUICConnection, error) {
++	var err error
++	select {
++	case <-p.done:
++		if p.err == nil {
++			return p.conn, nil
++		}
++		err = p.err
++	case <-ctx.Done():
++		err = ctx.Err()
++	}
++	return nil, &setupError{err, &p.stats}
++}
++
++// For an unresponsive IPv4 endpoint, try an independent IPv4 socket once.
++// Race only QUIC setup. The original remains eligible and only the winner
++// sends the HTTP/3 authentication request, with the original deadline.
++func (c *Client) dialNode(ctx context.Context, listener qtls.PacketDialer, server M.Socksaddr) (net.PacketConn, *quic.Conn, error) {
++	stats := quic.DialStatsFromContext(ctx)
++	if stats == nil || c.handshakeTimeout < 8*time.Second || !server.IsIPv4() || c.realmOptions != nil {
++		return c.quicDialer.DialContext(ctx, server.String(), listener, c.tlsConfig, c.quicConfig, true)
++	}
++	ctx, cancel := context.WithCancel(ctx)
++	defer cancel()
++	type result struct {
++		pc  net.PacketConn
++		qc  *quic.Conn
++		err error
++	}
++	results := make(chan result)
++	dial := func(l qtls.PacketDialer) {
++		pc, qc, err := c.quicDialer.DialContext(ctx, server.String(), l, c.tlsConfig.Clone(), c.quicConfig.Clone(), true)
++		select {
++		case results <- result{pc, qc, err}:
++		case <-ctx.Done():
++			if qc != nil {
++				_ = qc.CloseWithError(0, "")
++			}
++			if pc != nil {
++				_ = pc.Close()
++			}
++		}
++	}
++	go dial(listener)
++	retry := time.NewTimer(4 * time.Second)
++	defer retry.Stop()
++	pending := 1
++	var prior error
++	for {
++		select {
++		case <-ctx.Done():
++			return nil, nil, errors.Join(prior, context.Cause(ctx))
++		case <-retry.C:
++			n, sent, _, bytes, complete := stats.Snapshot()
++			if n == 1 && sent > 0 && bytes == 0 && !complete && ctx.Err() == nil {
++				pending++
++				go dial(qtls.PacketDialerFunc(func(ctx context.Context, _ string, addr string, dest netip.AddrPort) (net.PacketConn, error) {
++					return listener.ListenPacket(ctx, "udp4", addr, dest)
++				}))
++			}
++		case r := <-results:
++			pending--
++			if r.err == nil || prior == nil && pending == 0 {
++				return r.pc, r.qc, r.err
++			}
++			if pending == 0 {
++				return nil, nil, errors.Join(prior, r.err)
++			}
++			// Preserve a specific cause (e.g. certificate failure) if the other dial times out.
++			prior = r.err
++		}
++	}
++}

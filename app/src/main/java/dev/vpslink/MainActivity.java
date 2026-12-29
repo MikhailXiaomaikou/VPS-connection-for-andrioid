@@ -55,7 +55,9 @@ public final class MainActivity extends Activity {
     private PhoneDiagnosis.Probe directProbe = DirectProbe::run;
     private PhoneDiagnosis phone;
     private Future<?> phoneTask;
-    private Diagnostics beforeCheck;
+    private Diagnostics beforeCheck, checkedNode;
+    private long nodeDeadline;
+    private String nodeNote;
     private int selected;
     private boolean busy;
     private Orbit power;
@@ -269,7 +271,8 @@ public final class MainActivity extends Activity {
             if (phoneTask != null) phoneTask.cancel(true);
             phoneTask = null;
             phone = null;
-            beforeCheck = null;
+            beforeCheck = checkedNode = null;
+            nodeDeadline = 0;
             reportDialog = null;
             shownReport = null;
         });
@@ -278,7 +281,7 @@ public final class MainActivity extends Activity {
         reportDialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(v -> {
             refreshDiagnosis();
             String completed = completedReports();
-            if (completed.isEmpty() || (phone != null && phone.running())) return;
+            if (completed.isEmpty() || checkingDiagnosis()) return;
             String report = "云渡 " + updates.version + " · Android API " + Build.VERSION.SDK_INT + "\n" + completed;
             try {
                 getSystemService(ClipboardManager.class).setPrimaryClip(ClipData.newPlainText("云渡连接诊断", report));
@@ -293,11 +296,19 @@ public final class MainActivity extends Activity {
         catch (RuntimeException denied) { return null; }
     }
 
+    private boolean checkingDiagnosis() {
+        return phone != null && (phone.running() || nodeDeadline != 0);
+    }
+
     private void runDiagnosis() {
-        if (phone != null && phone.running()) return;
+        if (checkingDiagnosis()) return;
         PhoneDiagnosis check = PhoneDiagnosis.capture(getSystemService(ConnectivityManager.class));
         phone = check;
         beforeCheck = latestReport;
+        checkedNode = null;
+        nodeNote = "";
+        // Leave time for both site checks, including connection, TLS and response.
+        nodeDeadline = SystemClock.elapsedRealtime() + 70000;
         recheck();
         if (check.running()) {
             phoneTask = CHECKS.submit(() -> {
@@ -315,18 +326,24 @@ public final class MainActivity extends Activity {
         refreshDiagnosis();
     }
 
+    private void updateNodeCheck() {
+        if (nodeDeadline == 0) return;
+        if (state == OFF) nodeNote = "云渡未连接，本次仅检测手机直连。";
+        else if (state == WAITING) nodeNote = "网络已断开，本次节点检测已停止。";
+        // Freeze the first new result. A later automatic retry belongs to a different check.
+        else if (latestReport != null && latestReport != beforeCheck) checkedNode = latestReport;
+        else if (SystemClock.elapsedRealtime() >= nodeDeadline) nodeNote = "未收到本次节点检测结果，请重试。";
+        else return;
+        nodeDeadline = 0;
+    }
+
     private String completedReports() {
-        String text = "";
-        if (phone != null && !phone.running()) {
-            Diagnostics current = state != OFF && latestReport != beforeCheck ? latestReport : null;
-            text = phone.text(current);
+        if (phone != null) {
+            if (phone.running()) return "";
+            String node = checkedNode == null ? nodeNote : "本次节点检测\n" + checkedNode.text();
+            return phone.text(checkedNode) + (node.isEmpty() ? "" : "\n\n" + node);
         }
-        if (latestReport != null) {
-            if (!text.isEmpty()) text += "\n\n";
-            text += (phone == null ? "最近一次检测" :
-                    latestReport == beforeCheck || state == OFF ? "上次节点检测" : "本次节点检测")
-                    + "\n" + latestReport.text();
-        }
+        String text = latestReport == null ? "" : "最近一次检测\n" + latestReport.text();
         if (lastFailure != null && lastFailure != latestReport) {
             if (!text.isEmpty()) text += "\n\n";
             text += "上次异常\n" + lastFailure.text();
@@ -337,14 +354,22 @@ public final class MainActivity extends Activity {
     private void refreshDiagnosis() {
         if (reportDialog == null) return;
         if (phone != null && phone.network != null) {
-            phone.checkNetwork(activeNetwork());
+            Network current = activeNetwork();
+            phone.checkNetwork(current);
+            if (!phone.network.equals(current)) {
+                checkedNode = null;
+                nodeNote = "";
+                nodeDeadline = 0;
+            }
             if (!phone.running() && phoneTask != null && !phoneTask.isDone()) phoneTask.cancel(true);
         }
-        boolean checking = phone != null && phone.running();
+        updateNodeCheck();
+        boolean checking = checkingDiagnosis();
         String text = phone == null ? "点「一键检测」将直连 223.5.5.5 和百度，不经过节点。开启云渡时还会复查节点。" : "";
-        if (checking) text = phone.text(null);
+        if (phone != null && phone.running()) text = phone.text(null);
         String note = "";
-        if (state == WAITING) note = "手机暂无可用网络，恢复后会自动检测。";
+        if (phone != null) note = nodeDeadline == 0 ? "" : "正在检测节点，完成后可复制报告。";
+        else if (state == WAITING) note = "手机暂无可用网络，恢复后会自动检测。";
         else if (state == OFF) note = "云渡未连接，可单独检测手机直连。";
         else if (inspecting) note = "正在检测节点，请稍候…";
         else if (latestReport == null) note = message;

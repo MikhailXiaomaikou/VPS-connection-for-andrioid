@@ -13,15 +13,19 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
+	"strings"
 	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
 
+	"github.com/metacubex/mihomo/adapter"
 	"github.com/metacubex/mihomo/component/ca"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/hub/executor"
 	"github.com/metacubex/mihomo/log"
+	"github.com/metacubex/quic-go"
 	"github.com/metacubex/sing-quic/hysteria2"
 	"github.com/metacubex/sing/common"
 	M "github.com/metacubex/sing/common/metadata"
@@ -33,13 +37,21 @@ import (
 // The only destinations served by this test are in-process HTTP fixtures.
 type delayedPacketConn struct {
 	net.PacketConn
-	first    chan int
-	dropData atomic.Bool
+	first     chan int
+	dropData  atomic.Bool
+	blockNext atomic.Bool
+	blocked   string // accessed only by the server's receive loop
 }
 
 func (c *delayedPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 	for {
 		n, addr, err := c.PacketConn.ReadFrom(p)
+		if err == nil && n == 1200 && c.blockNext.CompareAndSwap(true, false) {
+			c.blocked = addr.String()
+		}
+		if err == nil && addr.String() == c.blocked {
+			continue
+		}
 		// Simulate a path with MTU 1280 (IPv4 + UDP headers take 28).
 		if err == nil && n > 1252 {
 			continue
@@ -256,5 +268,94 @@ func testHysteria2Tunnel(t *testing.T) {
 	if proxy == next || activeNetwork.Load() != 200 {
 		t.Fatal("Hysteria2 session was not replaced after a network change")
 	}
-	checkTunnelWithin(t, device, 8*time.Second)
+	// After handover, let all datagrams from the first new socket disappear.
+	// Only the fresh IPv4 socket can complete the request.
+	path.blockNext.Store(true)
+	begin := time.Now()
+	checkTunnelWithin(t, device, 10*time.Second)
+	if path.blockNext.Load() || time.Since(begin) < 3900*time.Millisecond {
+		t.Fatal("traffic did not exercise the delayed second connection")
+	}
+	checkTunnelWithin(t, device, 3*time.Second)
+}
+
+func TestSilentHysteriaSetup(t *testing.T) {
+	udp, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer udp.Close()
+	node, err := adapter.ParseProxy(map[string]any{
+		"type": "hysteria2", "name": "private-node", "server": "127.0.0.1",
+		"port": udp.LocalAddr().(*net.UDPAddr).Port, "password": "private-test", "handshake-timeout": 8,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer node.Close()
+	start := time.Now()
+	r := probe(t.Context(), node, []string{"https://example.com/", "https://example.org/"})
+	line := r.line()
+	fields := strings.Fields(line)
+	if len(fields) != 19 || fields[14] != "2" || strings.Join(fields[16:], " ") != "0 0 0" ||
+		r.delay != -4 || time.Since(start) > 12*time.Second || strings.Contains(line, "private") {
+		t.Fatalf("expected one shared timeout and two dial attempts: %s", line)
+	}
+	sent, err := strconv.Atoi(fields[15])
+	if err != nil || sent < 2 {
+		t.Fatalf("missing sent packets: %s", line)
+	}
+	// Check actual UDP source sockets, not just QUIC's transmit counters.
+	sources := make(map[string]bool)
+	udp.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+	for {
+		_, addr, err := udp.ReadFrom(make([]byte, 2048))
+		if err != nil {
+			break
+		}
+		sources[addr.String()] = true
+	}
+	if len(sources) != 2 {
+		t.Fatalf("got %d source sockets, want 2", len(sources))
+	}
+	t.Logf("Two sites shared a silent local node: %s", line)
+}
+
+// A QUIC server which completes TLS, but never answers HTTP/3. Silence at
+// this later stage must not be reported as a missing QUIC reply.
+func TestHysteriaAuthStall(t *testing.T) {
+	origin := httptest.NewTLSServer(nil)
+	defer origin.Close()
+	if err := ca.AddCertificate(string(origin.Certificate().Raw)); err != nil {
+		t.Fatal(err)
+	}
+	cert := origin.TLS.Certificates[0]
+	udp, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer udp.Close()
+	server, err := quic.Listen(udp, &qtls.Config{
+		NextProtos:   []string{"h3"},
+		Certificates: []qtls.Certificate{{Certificate: cert.Certificate, PrivateKey: cert.PrivateKey}},
+	}, &quic.Config{EnableDatagrams: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+	node, err := adapter.ParseProxy(map[string]any{
+		"type": "hysteria2", "name": "local-only", "server": "127.0.0.1", "sni": "example.com",
+		"port": udp.LocalAddr().(*net.UDPAddr).Port, "password": "local-test", "handshake-timeout": 8,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer node.Close()
+	r := probe(t.Context(), node, []string{"https://example.com/", "https://example.org/"})
+	line := r.line()
+	fields := strings.Fields(line)
+	if len(fields) != 19 || fields[14] != "1" || fields[16] == "0" || fields[17] == "0" || fields[18] != "1" {
+		t.Fatalf("expected completed QUIC and a stalled session setup: %s", line)
+	}
+	t.Logf("Local QUIC complete, no proxy authentication response: %s", line)
 }

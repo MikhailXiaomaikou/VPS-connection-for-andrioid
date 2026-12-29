@@ -10,3 +10,77 @@
 +						h.connStats.BytesLost.Add(uint64(p.Length))
 +					}
 +					cc.OnCongestionEvent(pn, p.Length, priorInFlight)
+--- transport.go
++++ transport.go
+@@ -318,0 +319,3 @@
++	if stats := DialStatsFromContext(ctx); stats != nil {
++		stats.observe(conn.Conn)
++	}
+--- /dev/null
++++ dialstats.go
+@@ -0,0 +1,65 @@
++package quic
++
++import (
++	"context"
++	"sync"
++)
++
++// One shared client offer can include two independent transports. Observe
++// only counters inside the QUIC stack, without wrapping the UDP socket.
++type DialStats struct {
++	mu      sync.Mutex
++	reads   []func() (uint64, uint64, uint64, bool)
++	stopped bool
++}
++
++type dialStatsKey struct{}
++
++func (d *DialStats) WithContext(ctx context.Context) context.Context {
++	return context.WithValue(ctx, dialStatsKey{}, d)
++}
++
++func DialStatsFromContext(ctx context.Context) *DialStats {
++	d, _ := ctx.Value(dialStatsKey{}).(*DialStats)
++	return d
++}
++
++func (d *DialStats) observe(c *Conn) {
++	d.mu.Lock()
++	defer d.mu.Unlock()
++	if d.stopped {
++		return
++	}
++	d.reads = append(d.reads, func() (uint64, uint64, uint64, bool) {
++		complete := false
++		select {
++		case <-c.HandshakeComplete():
++			complete = true
++		default:
++		}
++		sent := c.connStats.PacketsSent.Load()
++		received := c.connStats.PacketsReceived.Load()
++		return sent, received, c.connStats.BytesReceived.Load(), complete
++	})
++}
++
++// A winning transport retains context values. Do not retain a losing one.
++func (d *DialStats) Stop() {
++	d.mu.Lock()
++	defer d.mu.Unlock()
++	d.stopped = true
++	d.reads = nil
++}
++
++func (d *DialStats) Snapshot() (attempts int, sent, received, bytes uint64, complete bool) {
++	d.mu.Lock()
++	defer d.mu.Unlock()
++	for _, read := range d.reads {
++		tx, rx, n, ready := read()
++		sent += tx
++		received += rx
++		bytes += n
++		complete = complete || ready
++	}
++	return len(d.reads), sent, received, bytes, complete
++}

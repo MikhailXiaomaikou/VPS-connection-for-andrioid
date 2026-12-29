@@ -209,6 +209,47 @@ public class UpdatesTest {
         assertEquals("Google 通过，响应较慢", slow.summary());
         assertTrue(slow.text().contains("可复用会话"));
     }
+    @Test public void sharedSetupTimeoutShowsOneSetOfCountersBeforeAnyWebRequest() {
+        String base = "PROBE 8 -4 4 1 -4 0 0 15001 1 -4 0 0 13502 ";
+        Diagnostics silent = new Diagnostics(Diagnostics.Result.parse(base + "2 11 0 0 0"),
+                "移动数据", Uplink.Validation.VALIDATED, "hysteria2", true);
+        String text = silent.text();
+        assertTrue(silent.summary().contains("未观察到回包"));
+        assertTrue(text.contains("同一节点会话"));
+        assertTrue(text.contains("尚未向网站发送请求"));
+        assertTrue(text.contains("Google 等待 15001 ms"));
+        assertTrue(text.contains("Cloudflare 等待 13502 ms"));
+        assertTrue(text.contains("QUIC 建连尝试 2 次"));
+        assertTrue(text.contains("尝试发送 11 包"));
+        assertEquals(text.indexOf("尝试发送"), text.lastIndexOf("尝试发送"));
+        assertTrue(text.contains("Wi-Fi"));
+        assertTrue(text.contains("SS 节点"));
+        assertTrue(text.contains("TCP"));
+        assertFalse(text.contains("GFW"));
+        for (String stats : new String[]{"1 7 0 81 0", "1 7 3 2487 0"}) {
+            Diagnostics partial = new Diagnostics(Diagnostics.Result.parse(base + stats),
+                    "移动数据", Uplink.Validation.VALIDATED, "hysteria2", false);
+            assertEquals("收到数据，QUIC 握手超时", partial.summary());
+            assertTrue(partial.text().contains("QUIC 建连尝试 1 次"));
+            assertFalse(partial.text().contains("Wi-Fi"));
+        }
+        Diagnostics ready = new Diagnostics(Diagnostics.Result.parse(base + "1 8 4 2600 1"),
+                "移动数据", Uplink.Validation.VALIDATED, "hysteria2", false);
+        assertTrue(ready.summary().contains("节点会话建立超时"));
+        assertTrue(ready.text().contains("收到 2600 字节"));
+        assertTrue(ready.text().contains("已处理 4 包"));
+        assertTrue(ready.text().contains("认证日志"));
+    }
+    @Test public void malformedSharedSetupReportsAreRejected() {
+        String base = "PROBE 8 -4 4 1 -4 0 0 15001 1 -4 0 0 13502 ";
+        for (String stats : new String[]{"0 7 0 0 0", "3 7 0 0 0", "2 -1 0 0 0", "2 7 -1 0 0",
+                "1 7 0 -1 0", "1 7 1 0 0", "1 7 0 0 1", "1 7 0 0 2", "1 7 0 0",
+                "1 7 0 0 0 0", "1 7 private 0 0", "1 7 0 9223372036854775808 0"}) {
+            assertNull(stats, Diagnostics.Result.parse(base + stats));
+        }
+        assertNull(Diagnostics.Result.parse("PROBE 8 -4 4 2 -4 1 0 10501 1 -4 0 0 9001 1 7 0 0 0"));
+        assertNull(Diagnostics.Result.parse("PROBE 8 0 4 1 -4 0 0 10501 1 -7 0 0 9001 1 7 0 0 0"));
+    }
     @Test public void concurrentDiagnosisShowsSessionCountersAndDistinguishesCancellation() {
         Diagnostics report = new Diagnostics(Diagnostics.Result.parse(
                 "PROBE 9 6012 4 5 0 0 0 7512 4 204 1 5287 6012 0 0 0 0 241 13 12 1"),

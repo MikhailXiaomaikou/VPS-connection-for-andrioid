@@ -63,10 +63,47 @@ final class Diagnostics {
         }
     }
 
+    /** One shared Hysteria2 setup. Its counters belong to neither website individually. */
+    private static final class Setup {
+        final int attempts;
+        final long sent, received, bytes;
+        final boolean complete;
+
+        Setup(String[] fields) {
+            attempts = Integer.parseInt(fields[14]);
+            sent = Long.parseLong(fields[15]);
+            received = Long.parseLong(fields[16]);
+            bytes = Long.parseLong(fields[17]);
+            complete = fields[18].equals("1");
+            if (attempts < 1 || attempts > 2 || sent < 0 || received < 0 || bytes < received
+                    || (!complete && !fields[18].equals("0"))
+                    || (complete && (sent == 0 || received == 0))) throw new IllegalArgumentException();
+        }
+
+        String summary() {
+            if (complete) return "QUIC 已握手，节点会话建立超时";
+            if (bytes > 0) return "收到数据，QUIC 握手超时";
+            return sent > 0 ? "QUIC 超时，未观察到回包" : "QUIC 超时，未记录到发包";
+        }
+
+        String details() {
+            return "QUIC 建连尝试 " + attempts + " 次"
+                    + "\n尝试发送 " + sent + " 包  ·  收到 " + bytes + " 字节  ·  已处理 " + received + " 包";
+        }
+
+        String advice() {
+            if (complete) return "请检查 Hysteria2 服务端的认证日志和负载。";
+            if (bytes > 0) return "可查看服务端握手日志，核对 UDP 线路是否丢包。";
+            if (sent == 0) return "请确认云渡有权使用当前网络，断开后重新连接。";
+            return "可在当前网络试用已导入的 SS 节点，对比 TCP 连接。仅凭超时无法确定故障位置。";
+        }
+    }
+
     static final class Result {
         final long generation;
         final int delay, address;
         final Site first, second;
+        final Setup setup;
 
         private Result(String[] f) {
             generation = Long.parseLong(f[1]);
@@ -74,6 +111,9 @@ final class Diagnostics {
             address = Integer.parseInt(f[3]);
             first = new Site(f, 4, 14);
             second = new Site(f, 9, 18);
+            setup = f.length == 19 ? new Setup(f) : null;
+            if (setup != null && (delay != -4 || !nodeTimeout(first) || !nodeTimeout(second)))
+                throw new IllegalArgumentException();
             if (generation < 0 || first.stage == SKIPPED
                     || (second.stage == SKIPPED && first.stage != PASS)
                     || (first.stage == STOPPED && second.stage != PASS)
@@ -83,9 +123,14 @@ final class Diagnostics {
                 throw new IllegalArgumentException();
         }
 
+        private static boolean nodeTimeout(Site site) {
+            return site.stage == NODE && site.code == -4 && site.totalMs > 0
+                    && site.nodeMs == 0 && site.tlsMs == 0;
+        }
+
         static Result parse(String line) {
             String[] f = line.split(" ");
-            if ((f.length != 14 && f.length != 22) || !f[0].equals("PROBE")) return null;
+            if ((f.length != 14 && f.length != 19 && f.length != 22) || !f[0].equals("PROBE")) return null;
             try { return new Result(f); }
             catch (IllegalArgumentException invalid) { return null; }
         }
@@ -137,6 +182,7 @@ final class Diagnostics {
         Site a = result.first, b = result.second;
         if (a.code == -2 || b.code == -2) return "证书校验失败";
         if (protocol.equals("HYSTERIA2") && a.code == -4 && b.code == -4) {
+            if (result.setup != null) return result.setup.summary();
             if (a.stage == NODE && b.stage == NODE) return "QUIC 节点连接超时";
             if (a.noReply() && b.noReply()) return "QUIC 暂无回包";
             if (a.stage != WEB && b.stage != WEB) return "节点已连，网页握手超时";
@@ -174,7 +220,9 @@ final class Diagnostics {
         if (a.code == -9 || b.code == -9) return "请检查节点地址的 IP 版本，优先尝试支持 IPv4 的节点。";
         if (a.code == -7 && b.code == -7) return "连接被拒绝。请检查 VPS 上的代理服务是否运行、端口是否与配置一致。";
         String compare = otherPassed ? "同一节点曾在" + (network.equals("移动数据") ? " Wi-Fi " : "移动数据")
-                + "下通过。请在当前网络换另一节点对比。" : "";
+                + "下通过。" : "";
+        if (hy2 && result.setup != null) return compare + result.setup.advice();
+        if (otherPassed) compare += "请在当前网络换另一节点对比。";
         if (a.stage == NODE && b.stage == NODE) {
             if (validation == Uplink.Validation.UNCONFIRMED && !otherPassed)
                 return "系统也未确认网络可用。先断开 VPN 检查普通网页，若能上网，再核对节点端口和服务状态。";
@@ -192,9 +240,14 @@ final class Diagnostics {
     }
 
     String text() {
+        String sites = protocol.equals("HYSTERIA2") && result.setup != null
+                ? "两项检测都在等待同一节点会话，尚未向网站发送请求。"
+                    + "\nGoogle 等待 " + result.first.totalMs + " ms  ·  Cloudflare 等待 " + result.second.totalMs + " ms"
+                    + "\n\n" + result.setup.details()
+                : result.first.line("Google") + "\n" + result.second.line("Cloudflare");
         return summary() + "  ·  " + time + "\n" + network + " · " + networkStatus()
                 + "\n" + protocol + " · " + addressStatus()
-                + "\n\n" + result.first.line("Google") + "\n" + result.second.line("Cloudflare")
+                + "\n\n" + sites
                 + (result.first.rttMs > 0 || result.second.rttMs > 0
                 ? "\n\nQUIC 往返为平滑估计。收发和丢包为各次网页检测期间共享会话的统计，包含其他应用流量，不能相加。" : "")
                 + "\n\n" + advice();
