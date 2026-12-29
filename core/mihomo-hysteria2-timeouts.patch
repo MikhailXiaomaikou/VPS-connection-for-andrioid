@@ -1,0 +1,32 @@
+--- adapter/outbound/hysteria2.go
++++ adapter/outbound/hysteria2.go
+@@ -208 +208,9 @@
+-	clientOptions := hysteria2.ClientOptions{
++	// Allow the configured Hysteria2 setup window to cover QUIC too.
++	if timeout := time.Duration(option.HandshakeTimeout) * time.Second; timeout > 5*time.Second {
++		if timeout > 15*time.Second {
++			timeout = 15 * time.Second
++		}
++		quicConfig.HandshakeIdleTimeout = timeout
++	}
++
++	clientOptions := hysteria2.ClientOptions{
+--- tunnel/tunnel.go
++++ tunnel/tunnel.go
+@@ -427 +427,9 @@
+-func handleUDPConn(packet C.PacketAdapter) {
++// The initial Hysteria2 session can outlast the ordinary flow timeout.
++func flowDialTimeout(proxy C.Proxy, fallback time.Duration) time.Duration {
++	if proxy.Type() == C.Hysteria2 {
++		return 15 * time.Second
++	}
++	return fallback
++}
++
++func handleUDPConn(packet C.PacketAdapter) {
+@@ -474 +482 @@
+-			ctx, cancel := context.WithTimeout(context.Background(), C.DefaultUDPTimeout)
++			ctx, cancel := context.WithTimeout(context.Background(), flowDialTimeout(proxy, C.DefaultUDPTimeout))
+@@ -581 +589 @@
+-	ctx, cancel := context.WithTimeout(context.Background(), C.DefaultTCPTimeout)
++	ctx, cancel := context.WithTimeout(context.Background(), flowDialTimeout(proxy, C.DefaultTCPTimeout))

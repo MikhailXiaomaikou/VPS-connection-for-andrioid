@@ -189,6 +189,26 @@ public class UpdatesTest {
         assertNull(Diagnostics.Result.parse("PROBE 7 -4 4 2 -4 26 0 5011"));
         assertNull(Diagnostics.Result.parse("PROBE 7 92 4 2 -4 26 0 5011 2 -4 38 0 9001"));
     }
+    @Test public void hysteria2DistinguishesSetupFromWebHandshake() {
+        Diagnostics mixed = new Diagnostics(Diagnostics.Result.parse(
+                "PROBE 8 -4 4 1 -4 0 0 5001 2 -4 7047 0 9000"),
+                "移动数据", Uplink.Validation.VALIDATED,"hysteria2", false);
+        assertEquals("节点已连，网页握手超时", mixed.summary());
+        assertTrue(mixed.text().contains("节点 7047 ms"));
+        assertTrue(mixed.text().contains("握手 1953 ms"));
+        assertTrue(mixed.text().contains("至少一次已建立 Hysteria2 会话"));
+        Diagnostics blocked = new Diagnostics(Diagnostics.Result.parse(
+                "PROBE 8 -4 4 1 -4 0 0 15000 1 -4 0 0 15000"),
+                "移动数据", Uplink.Validation.VALIDATED,"hysteria2", true);
+        assertEquals("QUIC 节点连接超时", blocked.summary());
+        assertTrue(blocked.text().contains("UDP 端口"));
+        assertTrue(blocked.text().contains("Wi-Fi"));
+        Diagnostics slow = new Diagnostics(Diagnostics.Result.parse(
+                "PROBE 8 9650 4 4 204 7047 2400 9650 0 0 0 0 0"),
+                "移动数据", Uplink.Validation.VALIDATED,"hysteria2", false);
+        assertEquals("检测通过", slow.summary());
+        assertTrue(slow.text().contains("可复用会话"));
+    }
     @Test public void reportRefreshesAndCopyExcludesRawDetails() {
         int previous = TunnelService.state;
         String previousMessage = TunnelService.message;

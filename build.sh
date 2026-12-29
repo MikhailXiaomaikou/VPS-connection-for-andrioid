@@ -12,20 +12,23 @@ tags=cmfa,with_gvisor,no_naive,no_tailscale,no_zerotier,no_easytier,with_low_mem
 mkdir -p "$out"
 work=$(mktemp -d "$out/job.XXXXXX")
 trap 'rm -rf "$work"' EXIT
-# In sing-tun v0.4.30 the NIC can receive its first packet before the handlers
-# are registered. Patch a build-local copy, keeping the verified Go cache intact.
+# Apply pinned fixes to build-local module copies. Leave the verified Go cache intact.
 (
     cd core
-    module=github.com/metacubex/sing-tun
-    go mod download "$module"
-    dir=$(go list -mod=readonly -m -f '{{.Dir}}' "$module")
-    [[ "$dir" == */sing-tun@v0.4.30 ]] || { echo "Review the sing-tun patch for this version"; exit 1; }
-    cp -R "$dir" "$work/sing-tun"
-    chmod -R u+w "$work/sing-tun"
-    patch -s -F0 -d "$work/sing-tun" -p0 < sing-tun-startup.patch
     cp go.mod "$work/core.mod"
     cp go.sum "$work/core.sum"
-    go mod edit -modfile="$work/core.mod" -replace="$module=$work/sing-tun"
+    patch_dependency() {
+        local module=github.com/metacubex/$1 version=$2 file=$3 dir
+        go mod download "$module"
+        dir=$(go list -mod=readonly -m -f '{{.Dir}}' "$module")
+        [[ "$dir" == */"$1@$version" ]] || { echo "Review $file for this version"; exit 1; }
+        cp -R "$dir" "$work/$1"
+        chmod -R u+w "$work/$1"
+        patch -s -F0 -d "$work/$1" -p0 < "$file"
+        go mod edit -modfile="$work/core.mod" -replace="$module=$work/$1"
+    }
+    patch_dependency sing-tun v0.4.30 sing-tun-startup.patch
+    patch_dependency mihomo v1.19.36 mihomo-hysteria2-timeouts.patch
 )
 opts=(-buildvcs=false -mod=readonly -modfile="$work/core.mod" -tags "$tags")
 yaml="$out/snakeyaml-2.3.jar"

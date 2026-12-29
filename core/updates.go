@@ -89,7 +89,7 @@ func updateClient(proxy C.Proxy) *http.Client {
 				if err := target.SetRemoteAddress(address); err != nil {
 					return nil, err
 				}
-				attempt, cancel := context.WithTimeout(ctx, 10*time.Second)
+				attempt, cancel := context.WithTimeout(ctx, nodeTimeout(proxy, 10*time.Second))
 				defer cancel()
 				return proxy.DialContext(attempt, &target)
 			},

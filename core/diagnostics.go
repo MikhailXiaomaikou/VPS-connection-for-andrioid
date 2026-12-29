@@ -50,10 +50,17 @@ func elapsedMS(start time.Time) int {
 	return max(1, int(time.Since(start).Milliseconds()))
 }
 
+func nodeTimeout(proxy C.Proxy, ordinary time.Duration) time.Duration {
+	if proxy.Type() == C.Hysteria2 {
+		return 15 * time.Second
+	}
+	return ordinary
+}
+
 // Measure the actual request through the selected adapter. A successful
 // DialContext is not proof of authentication, especially for lazy protocols.
 // No direct test to a third party or extra bare TCP connection is required.
-func measure(ctx context.Context, proxy C.Proxy, address string) (m measurement) {
+func measure(ctx context.Context, proxy C.Proxy, address string, dialLimit time.Duration) (m measurement) {
 	start := time.Now()
 	defer func() { m.totalMS = elapsedMS(start) }()
 	m.stage = nodeStage
@@ -69,25 +76,34 @@ func measure(ctx context.Context, proxy C.Proxy, address string) (m measurement)
 	if target.SetRemoteAddress(net.JoinHostPort(req.URL.Hostname(), port)) != nil {
 		return
 	}
-	stream, err := proxy.DialContext(ctx, &target)
+	dial, stopDial := context.WithTimeout(ctx, nodeTimeout(proxy, dialLimit))
+	stream, err := proxy.DialContext(dial, &target)
+	stopDial()
 	if err != nil {
 		m.code = failure(err)
 		return
 	}
 	defer stream.Close()
 	m.nodeMS = elapsedMS(start)
+	// Start fresh clocks on this stream. A slow node setup must not consume
+	// the site's TLS or response window. Route changes still cancel all stages.
+	const handshake, response = 10 * time.Second, 6 * time.Second
+	web, stopWeb := context.WithTimeout(ctx, handshake+response+time.Second)
+	defer stopWeb()
 	// Reuse this one stream. Disable redirects and connection reuse, and
 	// require the normal TLS certificate chain for the original hostname.
 	transport := &http.Transport{
 		DialContext: func(context.Context, string, string) (net.Conn, error) {
 			return stream, nil
 		},
-		DisableKeepAlives: true,
-		TLSClientConfig:   &tls.Config{RootCAs: ca.GetCertPool()},
+		DisableKeepAlives:     true,
+		TLSHandshakeTimeout:   handshake,
+		ResponseHeaderTimeout: response,
+		TLSClientConfig:       &tls.Config{RootCAs: ca.GetCertPool()},
 	}
 	defer transport.CloseIdleConnections()
 	var connected atomic.Int64
-	req = req.WithContext(httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+	req = req.WithContext(httptrace.WithClientTrace(web, &httptrace.ClientTrace{
 		GotConn: func(httptrace.GotConnInfo) {
 			connected.Store(int64(elapsedMS(start)))
 		},
@@ -123,9 +139,7 @@ func probe(ctx context.Context, proxy C.Proxy, urls []string) (r probeResult) {
 		if i >= len(urls) || ctx.Err() != nil {
 			break
 		}
-		attempt, stop := context.WithTimeout(ctx, limit)
-		m := measure(attempt, proxy, urls[i])
-		stop()
+		m := measure(ctx, proxy, urls[i], limit)
 		r.sites[i] = m
 		if m.stage == complete {
 			r.delay = m.totalMS

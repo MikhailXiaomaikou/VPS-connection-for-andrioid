@@ -11,10 +11,11 @@ func TestNodeConfiguration(t *testing.T) {
 	defer C.SetHomeDir(C.Path.HomeDir())
 	C.SetHomeDir(t.TempDir())
 	cases := map[string]string{
-		"ss":     `"cipher":"aes-128-gcm","password":"only-a-test"`,
-		"trojan": `"password":"only-a-test","sni":"example.org"`,
-		"vless":  `"uuid":"16dc0011-0000-4000-8000-000000000000","network":"ws","tls":true,"ws-opts":{"path":"/ws"}`,
-		"vmess":  `"uuid":"16dc0011-0000-4000-8000-000000000000","alterId":0,"cipher":"auto","tls":true`,
+		"hysteria2": `"password":"only-a-test","sni":"example.org"`,
+		"ss":        `"cipher":"aes-128-gcm","password":"only-a-test"`,
+		"trojan":    `"password":"only-a-test","sni":"example.org"`,
+		"vless":     `"uuid":"16dc0011-0000-4000-8000-000000000000","network":"ws","tls":true,"ws-opts":{"path":"/ws"}`,
+		"vmess":     `"uuid":"16dc0011-0000-4000-8000-000000000000","alterId":0,"cipher":"auto","tls":true`,
 	}
 	for typ, opts := range cases {
 		t.Run(typ, func(t *testing.T) {
@@ -30,5 +31,19 @@ func TestNodeConfiguration(t *testing.T) {
 				t.Fatal("unexpected routing or listener configuration")
 			}
 		})
+	}
+}
+
+func TestHandshakeSetup(t *testing.T) {
+	for data, expected := range map[string]any{
+		`{"type":"hysteria2"}`:                       15,
+		`{"type":"hysteria2","handshake-timeout":4}`: float64(4),
+		`{"type":"hysteria2","handshake-timeout":0}`: float64(0),
+		`{"type":"ss"}`:                              nil,
+	} {
+		node, err := nodeOptions([]byte(data))
+		if err != nil || node["name"] != "EXIT" || node["handshake-timeout"] != expected {
+			t.Fatalf("unexpected setup for %s", data)
+		}
 	}
 }

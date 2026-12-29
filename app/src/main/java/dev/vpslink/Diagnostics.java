@@ -108,6 +108,10 @@ final class Diagnostics {
         if (result.address == -1) return "节点域名解析失败";
         Site a = result.first, b = result.second;
         if (a.code == -2 || b.code == -2) return "证书校验失败";
+        if (protocol.equals("HYSTERIA2") && a.code == -4 && b.code == -4) {
+            if (a.stage == NODE && b.stage == NODE) return "QUIC 节点连接超时";
+            if (a.stage != WEB && b.stage != WEB) return "节点已连，网页握手超时";
+        }
         if (a.stage == b.stage && a.code == b.code) return a.reason();
         if (a.stage == NODE && b.stage == NODE) return "无法连接节点";
         if (a.stage == WEB || b.stage == WEB) return "网页检测未通过";
@@ -116,6 +120,9 @@ final class Diagnostics {
 
     private String advice() {
         Site a = result.first, b = result.second;
+        boolean hy2 = protocol.equals("HYSTERIA2");
+        if (hy2 && result.delay > 0 && Math.max(a.nodeMs, b.nodeMs) > 5000)
+            return "Hysteria2 建立会话用时较长，网页检测已通过。同一网络下后续请求可复用会话。";
         if (result.delay > 0) return a.stage == PASS ? "本次经节点的 HTTPS 请求已通过。"
                 : "备用站点已通过，当前节点可用。首个站点可能暂时不可达。";
         if (validation == Uplink.Validation.CAPTIVE) return "请先完成当前网络的网页登录，再重新检测。";
@@ -128,11 +135,15 @@ final class Diagnostics {
         if (a.stage == NODE && b.stage == NODE) {
             if (validation == Uplink.Validation.UNCONFIRMED && !otherPassed)
                 return "系统也未确认网络可用。先断开 VPN 检查普通网页，若能上网，再核对节点端口和服务状态。";
+            if (hy2 && a.code == -4 && b.code == -4)
+                return compare + "Hysteria2 通过 UDP 建立 QUIC 会话。请对比 Wi-Fi 和移动数据，检查服务器的 UDP 端口与防火墙。仅凭超时无法确定是否有网络过滤。";
             String next = otherPassed ? compare : "请换网络对比同一节点，并检查 VPS 服务和防火墙。";
             return next + "运营商路由或网络过滤也可能造成此现象，无法仅凭超时判断是否为 GFW。";
         }
         if (a.stage == WEB || b.stage == WEB)
             return compare + "至少一次已完成 TLS 握手。请试开其他网页，核对节点出口和检测站点是否可用。";
+        if (hy2)
+            return compare + "至少一次已建立 Hysteria2 会话。网页握手还需要节点连到目标站点。若仅移动数据失败，可在同一网络试用 SS 节点，对比 UDP 线路和服务器出口。";
         return compare + "节点连接已建立，但未完成网页加密握手。请核对节点参数、服务端出口和线路。"
                 + (protocol.equals("SS") ? "SS 端口能连接也不能证明密码和加密方式正确。" : "");
     }

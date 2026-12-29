@@ -4,8 +4,8 @@ package main
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/binary"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -45,21 +45,23 @@ func changeNetwork(cfg *config.Config, data []byte, path networkPath) error {
 		_ = c.Close()
 		return true
 	})
+	previous := cfg.Proxies["EXIT"]
 	if path.Handle != offline {
-		var node map[string]any
-		if err := json.Unmarshal(data, &node); err != nil {
+		node, err := nodeOptions(data)
+		if err != nil {
 			return err
 		}
-		node["name"] = "EXIT"
 		next, err := adapter.ParseProxy(node, adapter.WithTunnelForAPI(tunnel.Tunnel))
 		if err != nil {
 			return err
 		}
-		previous := cfg.Proxies["EXIT"]
 		proxies := maps.Clone(cfg.Proxies)
 		proxies["EXIT"] = next
 		tunnel.UpdateProxies(proxies, cfg.Providers)
 		cfg.Proxies = proxies
+	}
+	// Stop the previous adapter's shared dial even when the network is lost.
+	if path.Handle != offline || previous.Type() == C.Hysteria2 {
 		_ = previous.Close()
 	}
 	resolver.ClearCache()
@@ -72,12 +74,15 @@ func changeNetwork(cfg *config.Config, data []byte, path networkPath) error {
 func failure(err error) int {
 	var dns *net.DNSError
 	var cert *tls.CertificateVerificationError
+	var hostname x509.HostnameError
+	var issuer x509.UnknownAuthorityError
+	var invalid x509.CertificateInvalidError
 	var op *net.OpError
 	var timeout net.Error
 	switch {
 	case errors.As(err, &dns), errors.Is(err, resolver.ErrIPNotFound):
 		return -1
-	case errors.As(err, &cert):
+	case errors.As(err, &cert), errors.As(err, &hostname), errors.As(err, &issuer), errors.As(err, &invalid):
 		return -2
 	case errors.Is(err, syscall.ECONNRESET):
 		return -3

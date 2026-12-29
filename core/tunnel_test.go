@@ -97,6 +97,10 @@ func serveRequest(listener net.Listener, host, method string, cipher ss.Cipher) 
 // Simulate an application on the phone. Ask the tunnel for a fake IP and
 // make a real TCP request to that IP. The proxy must see the original name.
 func checkTunnel(t *testing.T, device *os.File) {
+	checkTunnelWithin(t, device, 4*time.Second)
+}
+
+func checkTunnelWithin(t *testing.T, device *os.File, timeout time.Duration) {
 	t.Helper()
 	link, err := fdbased.New(&fdbased.Options{FDs: []int{int(device.Fd())}, MTU: tunnelMTU})
 	if err != nil {
@@ -146,7 +150,7 @@ func checkTunnel(t *testing.T, device *os.File) {
 		t.Fatalf("unexpected fake-IP answer: %v", reply.Answer)
 	}
 
-	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), timeout)
 	defer cancel()
 	target := tcpip.FullAddress{Addr: tcpip.AddrFromSlice(a.A.To4()), Port: 80}
 	tcp, err := gonet.DialContextTCP(ctx, client, target, ipv4.ProtocolNumber)
@@ -154,7 +158,7 @@ func checkTunnel(t *testing.T, device *os.File) {
 		t.Fatal(err)
 	}
 	defer tcp.Close()
-	tcp.SetDeadline(time.Now().Add(4 * time.Second))
+	tcp.SetDeadline(time.Now().Add(timeout))
 	request, err := http.NewRequest("GET", "http://vpslink.test/", nil)
 	if err != nil {
 		t.Fatal(err)
@@ -176,6 +180,10 @@ func TestTunnel(t *testing.T) {
 	// Mihomo keeps global TUN state even after Shutdown. Match Android,
 	// which launches a fresh core for each VPN session.
 	if protocol := os.Getenv("VPSLINK_TEST_PROTOCOL"); protocol != "" {
+		if protocol == "Hysteria2" {
+			testHysteria2Tunnel(t)
+			return
+		}
 		testTunnel(t, protocol == "Shadowsocks")
 		return
 	}
@@ -183,7 +191,7 @@ func TestTunnel(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, protocol := range []string{"SOCKS5", "Shadowsocks"} {
+	for _, protocol := range []string{"SOCKS5", "Shadowsocks", "Hysteria2"} {
 		t.Run(protocol, func(t *testing.T) {
 			cmd := exec.CommandContext(t.Context(), self, "-test.run=^TestTunnel$", "-test.timeout=30s")
 			cmd.Env = append(os.Environ(), "VPSLINK_TEST_PROTOCOL="+protocol)

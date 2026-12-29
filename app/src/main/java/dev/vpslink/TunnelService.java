@@ -60,7 +60,7 @@ public final class TunnelService extends VpnService {
                 socket.connect(new LocalSocketAddress(socketName, LocalSocketAddress.Namespace.ABSTRACT));
                 if (socket.getPeerCredentials().getUid() != android.os.Process.myUid())
                     throw new IOException();
-                socket.setSoTimeout(25000);
+                socket.setSoTimeout(45000);
                 DataOutputStream out = new DataOutputStream(socket.getOutputStream());
                 out.writeUTF(address);
                 out.flush();

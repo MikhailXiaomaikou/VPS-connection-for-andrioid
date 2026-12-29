@@ -88,12 +88,27 @@ func receive(conn *net.UnixConn) (int, error) {
 	return fds[0], nil
 }
 
-func configuration(data []byte, fd int) (*config.Config, error) {
+// Enable sing-quic's shared in-flight handshake so that one short-lived
+// caller cannot cancel QUIC setup for other apps. Preserve explicit options.
+func nodeOptions(data []byte) (map[string]any, error) {
 	var node map[string]any
 	if err := json.Unmarshal(data, &node); err != nil || node == nil {
 		return nil, errors.New("invalid node")
 	}
 	node["name"] = "EXIT"
+	if node["type"] == "hysteria2" {
+		if _, explicit := node["handshake-timeout"]; !explicit {
+			node["handshake-timeout"] = 15
+		}
+	}
+	return node, nil
+}
+
+func configuration(data []byte, fd int) (*config.Config, error) {
+	node, err := nodeOptions(data)
+	if err != nil {
+		return nil, err
+	}
 	raw := config.DefaultRawConfig()
 	raw.IPv6 = false
 	raw.FindProcessMode = process.FindProcessOff

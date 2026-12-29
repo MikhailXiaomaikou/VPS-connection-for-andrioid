@@ -42,6 +42,10 @@
 | TLS 握手超时 | 已建立到节点的连接，尚未确认代理转发成功。检查节点参数和服务器出口。SS 端口可达不能证明密码正确。 |
 | 等待响应超时或 HTTP 状态异常 | 加密握手已完成，检测站点未按预期响应。可尝试其他网页并核对实际出口。 |
 
+**Hysteria2 连接较慢时**，1.6 将节点连接、网页 TLS 握手和 HTTP 响应分开计时。建立 Hysteria2 会话依赖 UDP。若已连到节点但网页握手超时，还需考虑节点到目标站点的连接时间。若仅在移动数据下失败，可在同一网络下试用已导入的普通 SS 节点，再对比同一 Hysteria2 节点在 Wi-Fi 下的表现。
+
+Hysteria2 默认使用 15 秒的共享握手期限。同一网络下的并发请求可等待同一次握手，个别请求提前结束不会中断其它请求。切网时关闭旧会话并重新建立。已有配置中的 `handshake-timeout` 会保留。经过 VPN 的应用首次通过 Hysteria2 建立连接时，内核允许等待最多 15 秒，具体应用也可能自行提前超时。
+
 报告中的系统状态来自 Android 当前网络。通过选中的节点检测两个站点，主站通过时跳过备用站。若两次都在建立节点连接时失败，域名节点会通过内核原有的 DNS 服务复查一次。使用 IP 地址时跳过域名复查。报告不包含节点地址、名称、端口、订阅、凭据或底层错误原文。最近结果和上次异常仅在内存中保留，重新连接或更换配置后清除。点「复制报告」才会写入剪贴板，不自动上传。
 
 若持续「待验证」且网页打不开，先断开 VPN，用移动数据确认手机本身可以上网，再用同一节点直接连接。如果只有一个节点在移动数据下失败，可切换另一个节点对比。运营商路由、网络过滤（包括 GFW）、服务器防火墙或节点配置问题可能有相同表现。切网重连不能保证被阻断的服务器恢复可达，应用不会自动把流量切到其他节点。
@@ -59,7 +63,7 @@
 - Clash YAML 支持顶层 `proxies` 或 `payload` 列表、单个节点及其列表。每次最多 2 MiB、1000 项。可识别 SS、SSR、VMess、VLESS、Trojan、Hysteria、Hysteria2、TUIC、AnyTLS、Snell、WireGuard、SOCKS5、HTTP。具体参数由 Mihomo 校验。跳过不支持、需本地证书文件、链式代理或要求跳过 TLS 证书验证的节点。仅含 `proxy-providers` 引用的文件、规则组和脚本不受支持。混合配置可能只导入其中支持的节点。
 - 全局转发其他应用的 IPv4 流量。IPv6 被 Android VPN 阻止，UDP 取决于节点支持。不会照搬桌面端的分流策略、DNS、端口或控制器。云渡进程本身排除在 VPN 外以避免回环。关闭或意外退出后系统可能恢复直连，无断网保护。
 - 节点以 Android Keystore 密钥和 AES-GCM 加密保存在应用私有目录，禁用备份。选择「管理配置 → 删除本机配置」可清除节点和密钥。订阅仅在导入时通过 HTTPS 下载，不自动刷新。未集成统计或广告服务。
-- 仅导入信任的节点。运营方可能看到目的地址和未加密内容，普通 HTTP 或 SOCKS5 代理本身不提供隧道加密。节点域名通过阿里或 Cloudflare 的 HTTPS DNS 解析。使用 fake-IP，需远端解析时通过节点向 Cloudflare 或 Google 发送 DoH。启动或切网后经节点向 `https://www.gstatic.com/generate_204` 发起 HEAD 检测，失败时再试 `https://cp.cloudflare.com/generate_204`。分别等待最多 5 秒和 9 秒，收到 HTTPS 204 视为通过。成功后每两分钟复测，首次失败 5 秒后重试，后续每 20 秒重试。
+- 仅导入信任的节点。运营方可能看到目的地址和未加密内容，普通 HTTP 或 SOCKS5 代理本身不提供隧道加密。节点域名通过阿里或 Cloudflare 的 HTTPS DNS 解析。使用 fake-IP，需远端解析时通过节点向 Cloudflare 或 Google 发送 DoH。启动或切网后经节点向 `https://www.gstatic.com/generate_204` 发起 HEAD 检测，失败时再试 `https://cp.cloudflare.com/generate_204`。Hysteria2 连接节点最多等待 15 秒，其他节点两次分别等待 5 秒和 9 秒。随后另给网页 TLS 握手 10 秒、响应头 6 秒，收到 HTTPS 204 视为通过。成功后每两分钟复测，首次失败 5 秒后重试，后续每 20 秒重试。
 
 ## 构建和测试
 
@@ -73,9 +77,9 @@ adb install -r build/VPSLink-arm64-v8a.apk
 
 构建脚本校验 SnakeYAML 下载及 Go 模块，编译独立的 Mihomo 进程，并执行 APK 签名、签名验证和对齐检查。默认使用本地的 `build/debug.keystore`，没有时会生成测试密钥。自行构建的包通常与已安装包签名不同，无法覆盖安装。卸载会清除配置，请先保留原始配置。需要自有签名时，可通过环境变量 `VPSLINK_KEYSTORE` 和 `VPSLINK_STOREPASS` 指定密钥库和口令，另可指定 `VPSLINK_ALIAS`、`VPSLINK_KEYPASS`。密钥和口令都不应提交到 Git。
 
-使用 x86_64 Android 模拟器时，运行 `./build.sh x86_64`。构建和测试时脚本在临时目录为 sing-tun v0.4.30 应用 [启动顺序修复](core/sing-tun-startup.patch)，防止首个数据包先于协议处理器到达。原 Go 模块缓存保持不变。
+使用 x86_64 Android 模拟器时，运行 `./build.sh x86_64`。构建和测试时脚本在临时目录为 sing-tun v0.4.30 应用 [启动顺序修复](core/sing-tun-startup.patch)，为 Mihomo v1.19.36 应用 [Hysteria2 连接等待时间修复](core/mihomo-hysteria2-timeouts.patch)。原 Go 模块缓存保持不变。
 
-Java 测试位于 `tests/`，会在 Linux 上编译内核，验证剪贴板文字样例、分享链接转换和配置往返。Linux 集成测试用本地 SOCKS5、Shadowsocks 和 Unix 数据报套接字模拟网络与 TUN 设备，覆盖检测站点故障、断网、恢复及切网后的 DNS 和双向数据。另用本地 HTTPS 服务验证 GitHub 更新请求经节点发出。可运行 `VPSLINK_RACE=true ./build.sh test` 检查并发问题。真机验收请分别测试导入、Wi-Fi 与移动数据双向切换、后台运行、退出后恢复网络及真实节点的出口。
+Java 测试位于 `tests/`，会在 Linux 上编译内核，验证剪贴板文字样例、分享链接转换和配置往返。Linux 集成测试用本地 SOCKS5、Shadowsocks 和 Unix 数据报套接字模拟网络与 TUN 设备，覆盖检测站点故障、断网、恢复及切网后的 DNS 和双向数据。另用本地 Hysteria2 节点模拟约 7 秒的连接延迟，验证网页检测与应用的并发请求，并用本地 HTTPS 服务验证 GitHub 更新请求经节点发出。可运行 `VPSLINK_RACE=true ./build.sh test` 检查并发问题。真机验收请分别测试导入、Wi-Fi 与移动数据双向切换、后台运行、退出后恢复网络及真实节点的出口。
 
 更新测试涵盖检查频率、版本格式、架构、重定向域名、下载完整性和取消。运行上面的测试及 ARM64 构建后，另可安装 Maven 3.9、unzip，执行 `tests/android/run.sh`，在 Robolectric 的 Android 11 环境测试界面、更新提示、授权流程和包校验。测试使用临时密钥与模拟系统信息，不访问真实节点。
 

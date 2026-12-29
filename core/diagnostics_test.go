@@ -28,7 +28,8 @@ type unavailableNode struct {
 	err error
 }
 
-func (p unavailableNode) Addr() string { return "192.0.2.4:9000" }
+func (p unavailableNode) Addr() string        { return "192.0.2.4:9000" }
+func (p unavailableNode) Type() C.AdapterType { return C.Socks5 }
 func (p unavailableNode) DialContext(context.Context, *C.Metadata) (C.Conn, error) {
 	return nil, p.err
 }
@@ -109,7 +110,7 @@ func TestDiagnosticHTTPS(t *testing.T) {
 			}()
 			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 			defer cancel()
-			m := measure(ctx, proxy, "https://"+tc.host+"/generate_204")
+			m := measure(ctx, proxy, "https://"+tc.host+"/generate_204", time.Second)
 			if m.stage != tc.stage || m.code != tc.code {
 				t.Fatalf("unexpected HTTPS result %#v", m)
 			}
@@ -153,7 +154,7 @@ func TestDiagnosticAfterShadowsocksConnect(t *testing.T) {
 			}()
 			ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
 			defer cancel()
-			m := measure(ctx, proxy, tc.address)
+			m := measure(ctx, proxy, tc.address, time.Second)
 			if m.code != -4 || m.stage != tc.stage || m.nodeMS == 0 || m.totalMS < 400 {
 				t.Fatalf("wanted timeout after node connection, got %#v", m)
 			}
