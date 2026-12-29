@@ -203,7 +203,8 @@ public final class TunnelService extends VpnService {
             if (result.delay > 0) {
                 wifiPassed |= wifi;
                 cellularPassed |= cellular;
-                update(ONLINE, path.name + "  ·  节点检测通过  ·  " + result.delay + " ms");
+                String status = result.delay >= 5000 ? "网页响应较慢" : "网页检测通过";
+                update(ONLINE, path.name + "  ·  " + status + "  ·  " + result.delay + " ms");
             } else {
                 lastFailure = latestReport;
                 update(UNVERIFIED, path.name + "  ·  " + latestReport.summary() + "，正在重试");

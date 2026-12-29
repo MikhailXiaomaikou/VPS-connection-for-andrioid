@@ -4,6 +4,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"crypto/tls"
 	"encoding/binary"
@@ -68,14 +69,7 @@ func TestGitHubURLs(t *testing.T) {
 // hostname, without a DNS lookup or a direct request to the public internet.
 func TestUpdateViaNode(t *testing.T) {
 	const reply = "5 1.4 tag\n"
-	origin := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if "https://"+r.Host+r.URL.RequestURI() != apiFeed || r.Header.Get("Accept") != "application/vnd.github.raw+json" {
-			t.Errorf("unexpected URL or representation: %v", r.URL)
-			w.WriteHeader(404)
-			return
-		}
-		io.WriteString(w, reply)
-	}))
+	origin := httptest.NewTLSServer(nil)
 	defer origin.Close()
 	node, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
@@ -96,14 +90,21 @@ func TestUpdateViaNode(t *testing.T) {
 			done <- fmt.Errorf("wrong destination %v %v", host, err)
 			return
 		}
-		dst, err := net.DialTimeout("tcp", origin.Listener.Addr().String(), time.Second)
+		// Terminate TLS on the accepted stream. A second TCP relay can
+		// reset during shutdown after the client has the complete reply.
+		secure := tls.Server(c, origin.TLS.Clone())
+		req, err := http.ReadRequest(bufio.NewReader(secure))
 		if err != nil {
 			done <- err
 			return
 		}
-		defer dst.Close()
-		go io.Copy(dst, c)
-		_, err = io.Copy(c, dst)
+		defer req.Body.Close()
+		if req.Method != http.MethodGet || "https://"+req.Host+req.URL.RequestURI() != apiFeed ||
+			req.Header.Get("Accept") != "application/vnd.github.raw+json" {
+			done <- fmt.Errorf("unexpected URL or representation: %v", req.URL)
+			return
+		}
+		_, err = fmt.Fprintf(secure, "HTTP/1.1 200 OK\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s", len(reply), reply)
 		done <- err
 	}()
 	proxy, err := adapter.ParseProxy(map[string]any{"name": "test", "type": "socks5", "server": "127.0.0.1", "port": node.Addr().(*net.TCPAddr).Port})

@@ -261,13 +261,22 @@ public final class MainActivity extends Activity {
         });
         reportDialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(v -> {
             if (shownReport == null || (latestReport == null && lastFailure == null)) return;
-            String report = "云渡 " + updates.version + " · Android API " + Build.VERSION.SDK_INT + "\n" + shownReport;
+            String report = "云渡 " + updates.version + " · Android API " + Build.VERSION.SDK_INT + "\n" + completedReports();
             try {
                 getSystemService(ClipboardManager.class).setPrimaryClip(ClipData.newPlainText("云渡连接诊断", report));
                 toast("诊断已复制，不含节点地址和密码");
             } catch (SecurityException ignored) { toast("系统不允许复制到剪贴板"); }
         });
         refreshDiagnosis();
+    }
+
+    private String completedReports() {
+        String text = latestReport == null ? "" : "最近一次检测\n" + latestReport.text();
+        if (lastFailure != null && lastFailure != latestReport) {
+            if (!text.isEmpty()) text += "\n\n";
+            text += "上次异常\n" + lastFailure.text();
+        }
+        return text;
     }
 
     private void refreshDiagnosis() {
@@ -277,13 +286,8 @@ public final class MainActivity extends Activity {
         else if (state == OFF) text = "VPN 已断开。连接节点后会自动检测。";
         else if (inspecting) text = "正在检测当前网络和节点，请稍候…";
         else if (latestReport == null) text = message;
-        if (latestReport != null) {
-            if (!text.isEmpty()) text += "\n\n最近一次检测\n";
-            text += latestReport.text();
-        }
-        if (lastFailure != null && lastFailure != latestReport) {
-            text += "\n\n上次异常\n" + lastFailure.text();
-        }
+        String completed = completedReports();
+        if (!completed.isEmpty()) text += (text.isEmpty() ? "" : "\n\n") + completed;
         if (!text.equals(shownReport)) {
             reportDialog.setMessage(text);
             shownReport = text;

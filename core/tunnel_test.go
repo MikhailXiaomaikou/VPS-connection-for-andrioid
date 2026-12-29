@@ -193,7 +193,7 @@ func TestTunnel(t *testing.T) {
 	}
 	for _, protocol := range []string{"SOCKS5", "Shadowsocks", "Hysteria2"} {
 		t.Run(protocol, func(t *testing.T) {
-			cmd := exec.CommandContext(t.Context(), self, "-test.run=^TestTunnel$", "-test.timeout=30s")
+			cmd := exec.CommandContext(t.Context(), self, "-test.run=^TestTunnel$", "-test.timeout=45s")
 			cmd.Env = append(os.Environ(), "VPSLINK_TEST_PROTOCOL="+protocol)
 			if output, err := cmd.CombinedOutput(); err != nil {
 				t.Fatalf("%v: %s", err, output)

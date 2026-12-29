@@ -206,11 +206,39 @@ public class UpdatesTest {
         Diagnostics slow = new Diagnostics(Diagnostics.Result.parse(
                 "PROBE 8 9650 4 4 204 7047 2400 9650 0 0 0 0 0"),
                 "移动数据", Uplink.Validation.VALIDATED,"hysteria2", false);
-        assertEquals("检测通过", slow.summary());
+        assertEquals("Google 通过，响应较慢", slow.summary());
         assertTrue(slow.text().contains("可复用会话"));
+    }
+    @Test public void concurrentDiagnosisShowsSessionCountersAndDistinguishesCancellation() {
+        Diagnostics report = new Diagnostics(Diagnostics.Result.parse(
+                "PROBE 9 6012 4 5 0 0 0 7512 4 204 1 5287 6012 0 0 0 0 241 13 12 1"),
+                "移动数据", Uplink.Validation.VALIDATED, "hysteria2", false);
+        assertEquals("Cloudflare 通过，响应较慢", report.summary());
+        String details = report.text();
+        assertTrue(details.contains("已停止等待"));
+        assertFalse(details.contains("超时"));
+        assertTrue(details.contains("打开代理流 1 ms"));
+        assertTrue(details.contains("握手 5287 ms"));
+        assertTrue(details.contains("响应 724 ms"));
+        assertTrue(details.contains("QUIC 往返 241 ms"));
+        assertTrue(details.contains("发 13  收 12  丢包估计 1"));
+        assertTrue(details.contains("网页握手耗时较长"));
+        Diagnostics stalled = new Diagnostics(Diagnostics.Result.parse(
+                "PROBE 9 -4 4 2 -4 1 0 10029 2 -4 1 0 10001 241 7 0 0 241 8 0 0"),
+                "移动数据", Uplink.Validation.VALIDATED, "hysteria2", false);
+        assertTrue(stalled.text().contains("均未收到回包"));
+        Diagnostics loss = new Diagnostics(Diagnostics.Result.parse(
+                "PROBE 9 6012 4 2 -4 1 0 10002 4 204 1 5287 6012 780 28 17 6 600 15 12 3"),
+                "移动数据", Uplink.Validation.VALIDATED, "hysteria2", false);
+        assertTrue(loss.text().contains("丢包迹象"));
+        assertNotNull(Diagnostics.Result.parse("PROBE 9 2001 4 4 204 5 1000 2001 5 0 0 0 500"));
+        assertNull(Diagnostics.Result.parse("PROBE 9 -4 4 5 0 0 0 500 2 -4 1 0 10000"));
+        assertNull(Diagnostics.Result.parse("PROBE 9 6012 4 5 0 0 0 7512 4 204 1 5287 6012 0 0 0 0 241 -1 12 1"));
+        assertNull(Diagnostics.Result.parse("PROBE 9 6012 4 5 0 0 0 7512 4 204 1 5287 6012 0 0 0 0 text 5 12 1"));
     }
     @Test public void reportRefreshesAndCopyExcludesRawDetails() {
         int previous = TunnelService.state;
+        boolean wasInspecting = TunnelService.inspecting;
         String previousMessage = TunnelService.message;
         try {
             TunnelService.state = TunnelService.UNVERIFIED;
@@ -223,10 +251,15 @@ public class UpdatesTest {
             AlertDialog live = dialog();
             assertTrue(shadowOf(live).getMessage().toString().contains("连接节点超时"));
             assertEquals("复制报告", live.getButton(-3).getText().toString());
+            TunnelService.inspecting = true;
+            ReflectionHelpers.callInstanceMethod(app,"render");
+            assertTrue(shadowOf(live).getMessage().toString().contains("正在检测"));
             click(live, -3);
             ClipboardManager clipboard = app.getSystemService(ClipboardManager.class);
             String copy = clipboard.getPrimaryClip().getItemAt(0).getText().toString();
             assertTrue(copy.contains("移动数据"));
+            assertTrue(copy.contains("最近一次检测"));
+            assertFalse(copy.contains("正在检测"));
             assertTrue(copy.contains("9003 ms"));
             assertFalse(copy.contains("192.0.2.33"));
             assertFalse(copy.contains("secret"));
@@ -241,6 +274,7 @@ public class UpdatesTest {
             click(live, -1);
         } finally {
             TunnelService.latestReport = TunnelService.lastFailure = null;
+            TunnelService.inspecting = wasInspecting;
             TunnelService.state = previous;
             TunnelService.message = previousMessage;
         }

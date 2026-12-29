@@ -15,6 +15,7 @@ import (
 	"github.com/metacubex/mihomo/component/ca"
 	"github.com/metacubex/mihomo/component/resolver"
 	C "github.com/metacubex/mihomo/constant"
+	"github.com/metacubex/sing/common"
 )
 
 // Wire codes shared with Diagnostics.java. Never serialize a native error,
@@ -25,11 +26,38 @@ const (
 	tlsStage
 	httpStage
 	complete
+	stopped // other site succeeded, no failure inferred
 )
+
+// QUIC counters describe the shared connection, including simultaneous app
+// traffic. Take both snapshots from the actual stream, never a new session.
+type quicObserver interface {
+	QUICStats() (time.Duration, uint64, uint64, uint64)
+}
+
+type quicSample struct {
+	rttMS                int64
+	sent, received, lost uint64
+}
+
+func observeQUIC(observer quicObserver, sample *quicSample) func() {
+	_, tx, rx, lost := observer.QUICStats()
+	return func() {
+		rtt, tx2, rx2, lost2 := observer.QUICStats()
+		sample.rttMS = max(1, rtt.Milliseconds())
+		sample.sent = tx2 - tx
+		sample.received = rx2 - rx
+		// Late acknowledgments can undo previous loss declarations.
+		if lost2 > lost {
+			sample.lost = lost2 - lost
+		}
+	}
+}
 
 type measurement struct {
 	stage, code            int
 	nodeMS, tlsMS, totalMS int
+	quic                   quicSample
 }
 
 type probeResult struct {
@@ -42,6 +70,12 @@ func (r probeResult) line() string {
 	s := fmt.Sprintf("PROBE %d %d %d", r.generation, r.delay, r.address)
 	for _, m := range r.sites {
 		s += fmt.Sprintf(" %d %d %d %d %d", m.stage, m.code, m.nodeMS, m.tlsMS, m.totalMS)
+	}
+	if r.sites[0].quic.rttMS > 0 || r.sites[1].quic.rttMS > 0 {
+		for _, m := range r.sites {
+			q := m.quic
+			s += fmt.Sprintf(" %d %d %d %d", q.rttMS, q.sent, q.received, q.lost)
+		}
 	}
 	return s + "\n"
 }
@@ -85,6 +119,11 @@ func measure(ctx context.Context, proxy C.Proxy, address string, dialLimit time.
 	}
 	defer stream.Close()
 	m.nodeMS = elapsedMS(start)
+	if proxy.Type() == C.Hysteria2 {
+		if observer, ok := common.Cast[quicObserver](stream); ok {
+			defer observeQUIC(observer, &m.quic)()
+		}
+	}
 	// Start fresh clocks on this stream. A slow node setup must not consume
 	// the site's TLS or response window. Route changes still cancel all stages.
 	const handshake, response = 10 * time.Second, 6 * time.Second
@@ -126,6 +165,62 @@ func measure(ctx context.Context, proxy C.Proxy, address string, dialLimit time.
 	return
 }
 
+// Give the first site a head start. When it stalls, start the other through
+// the same proxy without waiting out a full TLS timeout. Always cancel the
+// losing request and distinguish it from an actual timeout in the report.
+func checkSites(ctx context.Context, proxy C.Proxy, urls []string, headStart time.Duration) (sites [2]measurement) {
+	if len(urls) == 0 || ctx.Err() != nil {
+		return
+	}
+	if len(urls) == 1 {
+		sites[0] = measure(ctx, proxy, urls[0], 5*time.Second)
+		return
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	type answer struct {
+		index int
+		measurement
+	}
+	answers := make(chan answer, 2)
+	var started [2]time.Time
+	start := func(i int, limit time.Duration) {
+		started[i] = time.Now()
+		go func() { answers <- answer{i, measure(ctx, proxy, urls[i], limit)} }()
+	}
+	start(0, 5*time.Second)
+	timer := time.NewTimer(headStart)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return
+	case result := <-answers:
+		sites[0] = result.measurement
+		if result.stage != complete && ctx.Err() == nil {
+			sites[1] = measure(ctx, proxy, urls[1], 9*time.Second)
+		}
+		return
+	case <-timer.C:
+		start(1, 9*time.Second)
+	}
+	for range 2 {
+		select {
+		case <-ctx.Done():
+			return
+		case result := <-answers:
+			sites[result.index] = result.measurement
+			if result.stage == complete {
+				other := 1 - result.index
+				if sites[other].stage == unused {
+					sites[other] = measurement{stage: stopped, totalMS: elapsedMS(started[other])}
+				}
+				return
+			}
+		}
+	}
+	return
+}
+
 func probe(ctx context.Context, proxy C.Proxy, urls []string) (r probeResult) {
 	host, _, _ := net.SplitHostPort(proxy.Addr())
 	if ip, err := netip.ParseAddr(host); err == nil {
@@ -134,13 +229,11 @@ func probe(ctx context.Context, proxy C.Proxy, urls []string) (r probeResult) {
 			r.address = 6
 		}
 	}
-	// Allow the backup a little longer on high-latency mobile paths.
-	for i, limit := range []time.Duration{5 * time.Second, 9 * time.Second} {
-		if i >= len(urls) || ctx.Err() != nil {
+	r.sites = checkSites(ctx, proxy, urls, 1500*time.Millisecond)
+	for i, m := range r.sites {
+		if m.stage == unused {
 			break
 		}
-		m := measure(ctx, proxy, urls[i], limit)
-		r.sites[i] = m
 		if m.stage == complete {
 			r.delay = m.totalMS
 			return

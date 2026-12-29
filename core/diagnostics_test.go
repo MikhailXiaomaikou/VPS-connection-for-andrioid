@@ -34,6 +34,69 @@ func (p unavailableNode) DialContext(context.Context, *C.Metadata) (C.Conn, erro
 	return nil, p.err
 }
 
+type waitingNode struct {
+	unavailableNode
+	started, done chan string
+}
+
+func (p waitingNode) DialContext(ctx context.Context, m *C.Metadata) (C.Conn, error) {
+	p.started <- m.Host
+	<-ctx.Done()
+	p.done <- m.Host
+	return nil, ctx.Err()
+}
+
+func TestCancelBothChecksOnHandover(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	node := waitingNode{started: make(chan string, 2), done: make(chan string, 2)}
+	finished := make(chan struct{})
+	go func() {
+		defer close(finished)
+		checkSites(ctx, node, []string{"https://first.test/", "https://second.test/"}, 5*time.Millisecond)
+	}()
+	checkBoth := func(events <-chan string) {
+		t.Helper()
+		seen := make(map[string]bool)
+		for range 2 {
+			select {
+			case host := <-events:
+				seen[host] = true
+			case <-time.After(time.Second):
+				t.Fatal("site check stuck")
+			}
+		}
+		if !seen["first.test"] || !seen["second.test"] {
+			t.Fatalf("expected both sites, got %v", seen)
+		}
+	}
+	checkBoth(node.started)
+	cancel()
+	checkBoth(node.done)
+	select {
+	case <-finished:
+	case <-time.After(time.Second):
+		t.Fatal("diagnosis did not exit")
+	}
+}
+
+type mockQUIC struct{ sent, received, lost uint64 }
+
+func (q *mockQUIC) QUICStats() (time.Duration, uint64, uint64, uint64) {
+	return 290 * time.Millisecond, q.sent, q.received, q.lost
+}
+
+func TestQUICSampleAfterLateAcknowledgement(t *testing.T) {
+	q := &mockQUIC{50, 51, 2}
+	var sample quicSample
+	finish := observeQUIC(q, &sample)
+	q.sent, q.received, q.lost = 53, 56, 1
+	finish()
+	if sample != (quicSample{290, 3, 5, 0}) {
+		t.Fatalf("invalid deltas after late ACK: %+v", sample)
+	}
+}
+
 func TestDiagnosticEntryFailures(t *testing.T) {
 	for code, err := range map[int]error{
 		-3: syscall.ECONNRESET,

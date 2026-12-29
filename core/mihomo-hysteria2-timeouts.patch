@@ -1,7 +1,10 @@
 --- adapter/outbound/hysteria2.go
 +++ adapter/outbound/hysteria2.go
-@@ -208 +208,9 @@
+@@ -208 +208,12 @@
 -	clientOptions := hysteria2.ClientOptions{
++	// Start at QUIC's minimum UDP payload on small-MTU links. Keep path
++	// MTU discovery enabled so a larger path can still use larger packets.
++	quicConfig.InitialPacketSize = 1200
 +	// Allow the configured Hysteria2 setup window to cover QUIC too.
 +	if timeout := time.Duration(option.HandshakeTimeout) * time.Second; timeout > 5*time.Second {
 +		if timeout > 15*time.Second {

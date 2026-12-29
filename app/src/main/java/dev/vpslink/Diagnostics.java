@@ -6,19 +6,29 @@ import java.util.Locale;
 
 /** A snapshot built from codes and durations, never raw exception text or a profile. */
 final class Diagnostics {
-    private static final int SKIPPED = 0, NODE = 1, TLS = 2, WEB = 3, PASS = 4;
+    private static final int SKIPPED = 0, NODE = 1, TLS = 2, WEB = 3, PASS = 4, STOPPED = 5;
 
     private static final class Site {
         final int stage, code, nodeMs, tlsMs, totalMs;
+        final long rttMs, sent, received, lost;
 
-        Site(String[] fields, int offset) {
+        Site(String[] fields, int offset, int stats) {
             stage = Integer.parseInt(fields[offset]);
             code = Integer.parseInt(fields[offset + 1]);
             nodeMs = Integer.parseInt(fields[offset + 2]);
             tlsMs = Integer.parseInt(fields[offset + 3]);
             totalMs = Integer.parseInt(fields[offset + 4]);
-            if (stage < SKIPPED || stage > PASS || code < -9 || code > 599
+            boolean measured = fields.length == 22;
+            rttMs = measured ? Long.parseLong(fields[stats]) : 0;
+            sent = measured ? Long.parseLong(fields[stats + 1]) : 0;
+            received = measured ? Long.parseLong(fields[stats + 2]) : 0;
+            lost = measured ? Long.parseLong(fields[stats + 3]) : 0;
+            if (stage < SKIPPED || stage > STOPPED || code < -9 || code > 599
                     || nodeMs < 0 || tlsMs < 0 || totalMs < 0 || nodeMs > totalMs || tlsMs > totalMs
+                    || rttMs < 0 || sent < 0 || received < 0 || lost < 0
+                    || (rttMs == 0 && (sent != 0 || received != 0 || lost != 0))
+                    || (rttMs != 0 && (stage < TLS || stage > PASS))
+                    || (stage == STOPPED && code != 0)
                     || (stage == PASS && code != 204)) throw new IllegalArgumentException();
         }
 
@@ -34,13 +44,22 @@ final class Diagnostics {
 
         String line(String name) {
             if (stage == SKIPPED) return name + " · 无需检测";
+            if (stage == STOPPED) return name + " · 另一站点已通过，已停止等待";
             StringBuilder s = new StringBuilder(name).append(" · ").append(reason());
             if (stage == NODE) return s.append("（").append(totalMs).append(" ms）").toString();
-            s.append("\n节点 ").append(nodeMs).append(" ms");
+            s.append(rttMs > 0 ? "\n打开代理流 " : "\n节点 ").append(nodeMs).append(" ms");
             int remainder = Math.max(0, totalMs - nodeMs - tlsMs);
-            if (stage == TLS) return s.append("  ·  握手 ").append(remainder).append(" ms").toString();
-            return s.append("  ·  握手 ").append(tlsMs).append(" ms  ·  响应 ")
-                    .append(remainder).append(" ms").toString();
+            s.append("  ·  握手 ").append(stage == TLS ? remainder : tlsMs).append(" ms");
+            if (stage != TLS) s.append("  ·  响应 ").append(remainder).append(" ms");
+            if (rttMs > 0) {
+                s.append("\nQUIC 往返 ").append(rttMs).append(" ms  ·  发 ").append(sent)
+                        .append("  收 ").append(received).append("  丢包估计 ").append(lost);
+            }
+            return s.toString();
+        }
+
+        boolean noReply() {
+            return rttMs > 0 && sent > 0 && received == 0 && code == -4;
         }
     }
 
@@ -53,16 +72,20 @@ final class Diagnostics {
             generation = Long.parseLong(f[1]);
             delay = Integer.parseInt(f[2]);
             address = Integer.parseInt(f[3]);
-            first = new Site(f, 4);
-            second = new Site(f, 9);
-            if (generation < 0 || first.stage == SKIPPED || (first.stage == PASS) != (second.stage == SKIPPED)
+            first = new Site(f, 4, 14);
+            second = new Site(f, 9, 18);
+            if (generation < 0 || first.stage == SKIPPED
+                    || (second.stage == SKIPPED && first.stage != PASS)
+                    || (first.stage == STOPPED && second.stage != PASS)
+                    || (second.stage == STOPPED && first.stage != PASS)
+                    || (first.stage == PASS && second.stage == PASS)
                     || (delay > 0) != (first.stage == PASS || second.stage == PASS))
                 throw new IllegalArgumentException();
         }
 
         static Result parse(String line) {
             String[] f = line.split(" ");
-            if (f.length != 14 || !f[0].equals("PROBE")) return null;
+            if ((f.length != 14 && f.length != 22) || !f[0].equals("PROBE")) return null;
             try { return new Result(f); }
             catch (IllegalArgumentException invalid) { return null; }
         }
@@ -103,6 +126,8 @@ final class Diagnostics {
     }
 
     String summary() {
+        if (result.delay >= 5000) return result.first.stage == PASS ? "Google 通过，响应较慢" : "Cloudflare 通过，响应较慢";
+        if (result.first.stage == STOPPED) return "Cloudflare 检测通过";
         if (result.delay > 0) return result.first.stage == PASS ? "检测通过" : "备用站点通过";
         if (validation == Uplink.Validation.CAPTIVE) return "网络需要登录";
         if (result.address == -1) return "节点域名解析失败";
@@ -110,6 +135,7 @@ final class Diagnostics {
         if (a.code == -2 || b.code == -2) return "证书校验失败";
         if (protocol.equals("HYSTERIA2") && a.code == -4 && b.code == -4) {
             if (a.stage == NODE && b.stage == NODE) return "QUIC 节点连接超时";
+            if (a.noReply() && b.noReply()) return "QUIC 暂无回包";
             if (a.stage != WEB && b.stage != WEB) return "节点已连，网页握手超时";
         }
         if (a.stage == b.stage && a.code == b.code) return a.reason();
@@ -121,12 +147,26 @@ final class Diagnostics {
     private String advice() {
         Site a = result.first, b = result.second;
         boolean hy2 = protocol.equals("HYSTERIA2");
-        if (hy2 && result.delay > 0 && Math.max(a.nodeMs, b.nodeMs) > 5000)
+        Site passed = a.stage == PASS ? a : b;
+        if (result.delay <= 0) {
+            if (validation == Uplink.Validation.CAPTIVE) return "请先完成当前网络的网页登录，再重新检测。";
+            if (a.code == -2 || b.code == -2) return "请检查手机日期、时间和服务端证书。不要关闭证书校验。";
+        }
+        if (hy2 && result.delay > 0 && passed.nodeMs > 5000)
             return "Hysteria2 建立会话用时较长，网页检测已通过。同一网络下后续请求可复用会话。";
+        if (hy2 && a.noReply() && b.noReply())
+            return "两次检测期间，手机发出了 QUIC 数据包，均未收到回包。请在同一地点对比 Wi-Fi 和移动数据，或切换 SS 节点。无法据此确定是否有网络过滤。";
+        if (hy2 && (result.delay <= 0 || result.delay >= 5000)
+                && (a.lost >= 3 || b.lost >= 3 || a.rttMs >= 1000 || b.rttMs >= 1000))
+            return "手机与节点之间的 QUIC 往返较慢或出现丢包迹象。请对比同一节点在 Wi-Fi 下的表现，并在移动数据下试用 SS 节点。";
+        if (result.delay >= 5000) {
+            String phase = passed.tlsMs >= 5000 ? "网页握手" : passed.nodeMs >= 5000 ? "连接节点" : "网页检测";
+            return "已通过代理收到网页响应，但" + phase + "耗时较长。若实际浏览也慢，请对比其他网页和同一网络下的其他节点。";
+        }
+        if (a.stage == STOPPED || b.stage == STOPPED)
+            return "已通过代理收到网页响应。另一站点提前停止，未判定为超时。";
         if (result.delay > 0) return a.stage == PASS ? "本次经节点的 HTTPS 请求已通过。"
                 : "备用站点已通过，当前节点可用。首个站点可能暂时不可达。";
-        if (validation == Uplink.Validation.CAPTIVE) return "请先完成当前网络的网页登录，再重新检测。";
-        if (a.code == -2 || b.code == -2) return "请检查手机日期、时间和服务端证书。不要关闭证书校验。";
         if (result.address == -1) return "手机未能解析节点域名。请核对配置中的服务器地址，换网络后重试。";
         if (a.code == -9 || b.code == -9) return "请检查节点地址的 IP 版本，优先尝试支持 IPv4 的节点。";
         if (a.code == -7 && b.code == -7) return "连接被拒绝。请检查 VPS 上的代理服务是否运行、端口是否与配置一致。";
@@ -152,6 +192,8 @@ final class Diagnostics {
         return summary() + "  ·  " + time + "\n" + network + " · " + networkStatus()
                 + "\n" + protocol + " · " + addressStatus()
                 + "\n\n" + result.first.line("Google") + "\n" + result.second.line("Cloudflare")
+                + (result.first.rttMs > 0 || result.second.rttMs > 0
+                ? "\n\nQUIC 往返为平滑估计。收发和丢包为各次网页检测期间共享会话的统计，包含其他应用流量，不能相加。" : "")
                 + "\n\n" + advice();
     }
 }

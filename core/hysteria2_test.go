@@ -31,27 +31,47 @@ import (
 // The only destinations served by this test are in-process HTTP fixtures.
 type delayedPacketConn struct {
 	net.PacketConn
-	first chan struct{}
+	first chan int
 }
 
 func (c *delayedPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
-	n, addr, err := c.PacketConn.ReadFrom(p)
-	if err == nil && c.first != nil {
-		close(c.first)
-		c.first = nil
-		time.Sleep(7047 * time.Millisecond)
+	for {
+		n, addr, err := c.PacketConn.ReadFrom(p)
+		// Simulate a path with MTU 1280 (IPv4 + UDP headers take 28).
+		if err == nil && n > 1252 {
+			continue
+		}
+		if err == nil && c.first != nil {
+			c.first <- n
+			c.first = nil
+			time.Sleep(7047 * time.Millisecond)
+		}
+		return n, addr, err
 	}
-	return n, addr, err
 }
 
 type mobileFixture struct {
-	tls *tls.Config
+	tls     *tls.Config
+	stopped chan struct{}
 }
 
 func (f mobileFixture) NewConnection(ctx context.Context, conn net.Conn, metadata M.Metadata) error {
 	conn.SetDeadline(time.Now().Add(8 * time.Second))
 	method := http.MethodGet
 	switch metadata.Destination.String() {
+	case "stall.test:443":
+		// Accept a ClientHello but send nothing. The other site should
+		// succeed without waiting for this request's ten-second timeout.
+		conn.SetDeadline(time.Now().Add(13 * time.Second))
+		n, err := io.Copy(io.Discard, conn)
+		if n > 0 && err == nil {
+			close(f.stopped)
+		}
+		return err
+	case "127.0.0.1:443":
+		time.Sleep(5287 * time.Millisecond)
+		conn = tls.Server(conn, f.tls.Clone())
+		method = http.MethodHead
 	case "example.com:443":
 		// More than the 1953 ms previously left by a shared 9 second timeout.
 		time.Sleep(2400 * time.Millisecond)
@@ -68,6 +88,9 @@ func (f mobileFixture) NewConnection(ctx context.Context, conn net.Conn, metadat
 	defer req.Body.Close()
 	if req.Method != method {
 		return errors.New("unexpected method")
+	}
+	if req.Host == "127.0.0.1" {
+		time.Sleep(724 * time.Millisecond)
 	}
 	_, err = io.WriteString(conn, "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
 	return err
@@ -94,8 +117,9 @@ func testHysteria2Tunnel(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer udp.Close()
+	cancelled := make(chan struct{})
 	service, err := hysteria2.NewService[int](hysteria2.ServiceOptions{
-		Context: t.Context(), Logger: log.SingLogger, Handler: mobileFixture{origin.TLS},
+		Context: t.Context(), Logger: log.SingLogger, Handler: mobileFixture{origin.TLS, cancelled},
 		TLSConfig:  &qtls.Config{Certificates: []qtls.Certificate{{Certificate: cert.Certificate, PrivateKey: cert.PrivateKey}}},
 		UDPTimeout: 10 * time.Second, UdpMTU: 1197,
 	})
@@ -103,7 +127,7 @@ func testHysteria2Tunnel(t *testing.T) {
 		t.Fatal(err)
 	}
 	service.UpdateUsers([]int{1}, []string{"local-test"})
-	first := make(chan struct{})
+	first := make(chan int, 1)
 	if err = service.Start(&delayedPacketConn{PacketConn: udp, first: first}); err != nil {
 		t.Fatal(err)
 	}
@@ -131,7 +155,10 @@ func testHysteria2Tunnel(t *testing.T) {
 		result <- probe(t.Context(), proxy, []string{"https://example.com/generate_204"})
 	}()
 	select {
-	case <-first:
+	case size := <-first:
+		if size != 1200 {
+			t.Fatalf("initial QUIC packet was %d bytes", size)
+		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("no local QUIC handshake")
 	}
@@ -151,10 +178,30 @@ func testHysteria2Tunnel(t *testing.T) {
 		if m.stage != complete || m.nodeMS < 7000 || m.tlsMS < 2300 || r.delay < 9300 {
 			t.Fatalf("unexpected mobile diagnosis: %s", r.line())
 		}
-		t.Logf("Hysteria2 + application traffic passed, QUIC setup %d ms, site TLS %d ms, total %d ms", m.nodeMS, m.tlsMS, r.delay)
+		if m.quic.rttMS < 1 || m.quic.sent == 0 || m.quic.received == 0 {
+			t.Fatalf("missing QUIC path measurements: %s", r.line())
+		}
+		t.Logf("Hysteria2 + application traffic passed, QUIC setup %d ms, site TLS %d ms, total %d ms, QUIC %+v", m.nodeMS, m.tlsMS, r.delay, m.quic)
 	case <-time.After(10 * time.Second):
 		t.Fatal("probe did not finish")
 	}
+
+	// Simulate a reused session with one stalled TLS handshake and the
+	// independent 5287 ms handshake + 724 ms response from the second site.
+	started = time.Now()
+	r := probe(t.Context(), proxy, []string{"https://stall.test/", "https://127.0.0.1/"})
+	elapsed := time.Since(started)
+	if r.sites[0].stage != stopped || r.sites[1].stage != complete ||
+		r.sites[1].tlsMS < 5200 || r.delay < 6000 || elapsed >= 10*time.Second {
+		t.Fatalf("slow fallback took %s: %s", elapsed, r.line())
+	}
+	t.Logf("Concurrent checks took %s: %s", elapsed, r.line())
+	select {
+	case <-cancelled:
+	case <-time.After(time.Second):
+		t.Fatal("still waiting for the first site after the second passed")
+	}
+	checkTunnelWithin(t, device, 4*time.Second)
 
 	// Keep the same TUN after losing Wi-Fi. The next HTTP request must
 	// establish a fresh QUIC connection on the replacement path.

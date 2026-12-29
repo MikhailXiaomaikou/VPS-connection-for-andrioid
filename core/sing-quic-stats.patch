@@ -1,0 +1,20 @@
+--- hysteria2/client.go
++++ hysteria2/client.go
+@@ -592 +592,2 @@
+-		destination: destination,
++		session:     conn.quicConn,
++		destination: destination,
+@@ -699 +700,2 @@
+-type clientConn struct {
++type clientConn struct {
++	session *quic.Conn
+@@ -706 +708,8 @@
+-func (c *clientConn) NeedHandshake() bool {
++// Restrict observers to aggregate path measurements for the session that
++// owns this stream. Do not expose the transport or its addresses.
++func (c *clientConn) QUICStats() (time.Duration, uint64, uint64, uint64) {
++	s := c.session.ConnectionStats()
++	return s.SmoothedRTT, s.PacketsSent, s.PacketsReceived, s.PacketsLost
++}
++
++func (c *clientConn) NeedHandshake() bool {
