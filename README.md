@@ -2,6 +2,18 @@
 
 云渡将 Clash 配置里的一个节点接入 Android 系统 VPN。适用于已经有可用 Clash 节点或订阅的用户。手机无需 root。只有 SSH 登录信息时，需先在服务器上提供兼容的代理服务。
 
+**[下载最新版安卓安装包](https://github.com/MikhailXiaomaikou/VPS-connection-for-andrioid/releases/latest)**。大多数手机选 ARM64。首次从 1.0 或 1.1 升级时，打开下载的 APK 直接覆盖安装，保留原有节点。请先断开 VPN，避免更新时中断正在进行的工作。
+
+## 随 GitHub 更新
+
+从 1.2 开始，打开云渡或切回前台时，应用默认每 24 小时最多检查一次。发现新版后，首页顶部会出现提示。点提示可查看版本、架构和下载大小，点「下载更新」后才会下载。首次可能需要允许云渡安装应用，返回后由 Android 显示安装确认。安装后可关闭此权限。
+
+在首页底部点「版本更新」可随时手动检查或关闭自动检查。应用退出后不会常驻后台检查，也不会静默安装。这个功能更新云渡本身，订阅仍需手动重新导入。
+
+手机只读取本仓库 `main` 上的 [updates.txt](updates.txt)。发布者更新这份清单后，手机才会看到新版。普通源码提交不会触发升级。清单中的版本号必须高于已安装版本。应用根据本机架构选择安装包，固定从本项目的版本标签或 GitHub Release 下载，校验大小、SHA-256、包名、版本、系统兼容性、内核架构及签名证书。校验不通过时停止安装。
+
+检查时只访问 GitHub，不上传节点、订阅或剪贴板。GitHub 会看到网络出口地址。云渡自身在 VPN 隧道外，若直连 GitHub 失败，可通过浏览器打开上方发布页下载。自动检查失败时不会影响现有节点和 VPN。
+
 ## 从 Clash Verge 迁移
 
 1. 在电脑上打开 Clash Verge 的「订阅」，找到当前选中的配置。复制原始 HTTPS 订阅链接，或通过配置菜单打开本地文件所在目录，将含 `proxies:` 列表的 YAML 安全传到手机。不同版本的菜单名称可能有差异。电脑上的 `127.0.0.1:7890` 之类的本地监听地址无法用作 VPS 地址。
@@ -37,11 +49,42 @@ Linux x86_64 环境需要 JDK 21、Go 1.26、Android SDK Platform 35 和 Build T
 adb install -r build/VPSLink-arm64-v8a.apk
 ```
 
-构建脚本校验 SnakeYAML 下载及 Go 模块，编译独立的 Mihomo 进程，并执行 APK 签名、签名验证和对齐检查。测试密钥仅位于被忽略的 `build/debug.keystore`。请勿将其用于正式发布。不同测试签名覆盖安装前需先卸载旧包，卸载会清除配置。
+构建脚本校验 SnakeYAML 下载及 Go 模块，编译独立的 Mihomo 进程，并执行 APK 签名、签名验证和对齐检查。默认使用本地的 `build/debug.keystore`，没有时会生成测试密钥。自行构建的包通常与已安装包签名不同，无法覆盖安装。卸载会清除配置，请先保留原始配置。需要自有签名时，可通过环境变量 `VPSLINK_KEYSTORE` 和 `VPSLINK_STOREPASS` 指定密钥库和口令，另可指定 `VPSLINK_ALIAS`、`VPSLINK_KEYPASS`。密钥和口令都不应提交到 Git。
 
 使用 x86_64 Android 模拟器时，额外设置 `ANDROID_NDK_HOME` 指向 Android NDK r27c，运行 `./build.sh x86_64`。该包仅适合相应架构。
 
 Java 测试位于 `tests/`，会在 Linux 上编译内核，验证剪贴板文字样例、分享链接转换和配置往返。Linux 集成测试用本地 SOCKS5 服务和 Unix 数据报套接字模拟网络与 TUN 设备，无需真实节点、root 或外网。真机验收请分别测试导入、切换、后台运行、退出后恢复网络及真实节点的出口。
+
+更新测试涵盖检查频率、版本格式、架构、重定向域名、下载完整性和取消。运行上面的测试及 ARM64 构建后，另可安装 Maven 3.9、unzip，执行 `tests/android/run.sh`，在 Robolectric 的 Android 11 环境测试界面、更新提示、授权流程和包校验。测试使用临时密钥与模拟系统信息，不访问真实节点。
+
+## 发布新版
+
+本项目的公开测试包沿用初版签名。发布者应将原签名密钥单独加密备份。丢失原密钥将无法给已安装的用户提供同签名更新。`release.py` 固定校验原证书指纹，遇到不同签名会停止。私钥不会被放入源码、APK 或发布标签。
+
+1. 在 `app/src/main/AndroidManifest.xml` 中同时递增 `versionCode` 和 `versionName`，准备好双架构构建环境、原签名密钥和 Python 3。先提交并复查源码。
+2. 在仓库根目录执行下面的构建和检查。检查通过后，将生成的 `build/updates.txt` 复制到仓库根目录，复查后提交。请勿在这一步重新构建 APK，重新构建会改变文件摘要。
+
+```bash
+./build.sh test
+./build.sh
+./build.sh x86_64
+./release.py
+java -cp build/tests dev.vpslink.UpdateFeedTest build/updates.txt build
+cp build/updates.txt updates.txt
+git add updates.txt
+git commit -m "Update the Android release feed" -- updates.txt
+```
+
+3. 工作区干净后执行 `./release.py --tag`。它只创建本地标签，标签内的 `dist/` 附带两份 APK 和依赖源码索引，主分支保留源码和版本清单。用以下命令将主分支和标签一起推送，发布后核对手机实际访问的两个下载地址。需要 GitHub CLI 写权限。推送前请确认目标仓库、分支和发布说明。
+
+```bash
+tag="v$(awk 'NR==1 {print $2}' updates.txt)"
+git push --atomic origin HEAD:refs/heads/main "refs/tags/$tag"
+gh release create "$tag" --verify-tag --title "云渡 $tag" --notes-file build/release-notes.md
+java -cp build/tests dev.vpslink.UpdateFeedTest --live
+```
+
+GitHub 的原始文件服务可能会缓存几分钟。若在线核对仍读到旧清单，稍后重新核对即可。不要覆盖已发布的同名标签。发布修正时请提高版本号。
 
 ## 源码及许可
 

@@ -38,6 +38,7 @@ public final class MainActivity extends Activity {
     private final Handler timer = new Handler();
     private List<Profiles.Node> nodes = Collections.emptyList();
     private Vault vault;
+    private AppUpdates updates;
     private int selected;
     private boolean busy;
     private Orbit power;
@@ -110,6 +111,10 @@ public final class MainActivity extends Activity {
         add(header,info,76,48,0,0);
         add(body,header,FILL,WRAP,0,0);
 
+        TextView updateBanner = label("",14,TEAL,true);
+        updateBanner.setBackground(shape(0xffd9f4ea,14,0));
+        add(body,updateBanner,FILL,48,8,0);
+
         FrameLayout hero = new FrameLayout(this);
         hero.addView(new Orbit(this,false), new FrameLayout.LayoutParams(FILL,FILL));
         LinearLayout stack = column(true);
@@ -171,6 +176,15 @@ public final class MainActivity extends Activity {
         importButton.setOnClickListener(v -> imports());
         add(body,importButton,FILL,54,16,0);
         add(body,label("全局代理   ·   IPv4   ·   配置仅保存在本机",12,SUB,false),FILL,WRAP,16,0);
+        LinearLayout footer = column(false);
+        TextView updateAction = label("",14,TEAL,true);
+        updates = new AppUpdates(this,updateAction,updateBanner);
+        TextView version = label("云渡 " + updates.version,13,SUB,false);
+        version.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+        updateAction.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
+        add(footer,version,0,48,0,1);
+        add(footer,updateAction,0,48,0,1);
+        add(body,footer,FILL,WRAP,6,0);
         setContentView(scroll);
     }
 
@@ -208,8 +222,9 @@ public final class MainActivity extends Activity {
     private final Runnable refresh = new Runnable() {
         @Override public void run() { render(); timer.postDelayed(this,750); }
     };
-    @Override protected void onResume() { super.onResume(); refresh.run(); }
-    @Override protected void onPause() { timer.removeCallbacks(refresh); super.onPause(); }
+    @Override protected void onResume() { super.onResume(); refresh.run(); updates.resume(); }
+    @Override protected void onPause() { updates.pause(); timer.removeCallbacks(refresh); super.onPause(); }
+    @Override protected void onDestroy() { updates.destroy(); super.onDestroy(); }
 
     private void toast(String text) { Toast.makeText(this,text,Toast.LENGTH_SHORT).show(); }
 
@@ -414,7 +429,8 @@ public final class MainActivity extends Activity {
                         +"2   导入后选择节点，点电源键并允许系统 VPN 请求。仅使用所选节点，不执行原分流规则。\n\n"
                         +"3   已连接表示通过节点访问 gstatic 的 HTTPS 检测成功。待验证时 VPN 仍在运行。点电源键或通知栏的「断开」退出。\n\n"
                         +"请信任你的节点运营方。运行期间其他应用的 IPv4 流量交由它转发，IPv6 被阻止。断开后恢复普通网络。\n\n"
-                        +"云渡 1.1    ·    Mihomo v1.19.36 (GPLv3)\nSnakeYAML 2.3 (Apache 2.0)")
+                        +"在首页底部点「版本更新」，可检查 GitHub 新版本或关闭自动检查。\n\n"
+                        +"云渡 " + updates.version + "    ·    Mihomo v1.19.36 (GPLv3)\nSnakeYAML 2.3 (Apache 2.0)")
                 .setPositiveButton("知道了",null).show();
     }
 }

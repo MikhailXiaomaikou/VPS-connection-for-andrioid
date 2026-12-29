@@ -1,6 +1,15 @@
 /build/
 *.keystore
 *.jks
+*.p12
+*.pfx
+*.pem
+*.key
+.env
+.env.*
+/dist/
+*.apk
+*.apk.idsig
 local.properties
 .idea/
 .gradle/

@@ -38,7 +38,7 @@ final class Vault {
             connection.setUseCaches(false);
             connection.setConnectTimeout(10000);
             connection.setReadTimeout(15000);
-            connection.setRequestProperty("User-Agent", "clash.meta/v1.19.36 VPSLink/1.1");
+            connection.setRequestProperty("User-Agent", "clash.meta/v1.19.36 VPSLink");
             try {
                 int status = connection.getResponseCode();
                 if (status == 200) return ImportText.read(connection.getInputStream());
