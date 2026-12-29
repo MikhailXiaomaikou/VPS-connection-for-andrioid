@@ -39,4 +39,5 @@ cp="$root/build/snakeyaml-2.3.jar:$(printf "%s:" "$work"/deps/*.jar)$android"
 java com.sun.tools.javac.Main -proc:none -cp "$cp" -encoding UTF-8 -d "$work/classes" \
     "$work/gen/dev/vpslink/R.java" "$src/java/dev/vpslink/"*.java tests/android/*.java
 java -Drobolectric.offline=true -Drobolectric.dependency.dir="$out/sdk" -cp "$work/classes:$cp" \
-    org.junit.runner.JUnitCore dev.vpslink.PasteTest dev.vpslink.UpdatesTest dev.vpslink.UplinkTest
+    org.junit.runner.JUnitCore dev.vpslink.PasteTest dev.vpslink.UpdatesTest dev.vpslink.UplinkTest \
+    dev.vpslink.DirectProbeTest dev.vpslink.PhoneDiagnosisTest

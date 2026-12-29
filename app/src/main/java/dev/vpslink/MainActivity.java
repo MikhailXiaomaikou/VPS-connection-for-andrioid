@@ -10,6 +10,8 @@ import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.net.ConnectivityManager;
+import android.net.Network;
 import android.net.Uri;
 import android.net.VpnService;
 import android.os.Build;
@@ -22,25 +24,38 @@ import android.view.Gravity;
 import android.view.View;
 import android.view.WindowManager;
 import android.widget.*;
+import java.io.BufferedReader;
+import java.io.IOException;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
 import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipOutputStream;
 
 import static dev.vpslink.TunnelService.*;
 
 public final class MainActivity extends Activity {
-    private static final int FILE = 1, VPN = 2, NOTIFY = 3;
+    private static final int FILE = 1, VPN = 2, NOTIFY = 3, EXPORT_CHECK = 4;
     private static final int INK = 0xff102f30, SUB = 0xff637977, TEAL = 0xff006c60;
     private static final int FILL = -1, WRAP = -2;
     private static final ExecutorService IO = Executors.newSingleThreadExecutor();
+    private static final ExecutorService CHECKS = Executors.newSingleThreadExecutor();
     private final Handler timer = new Handler();
     private List<Profiles.Node> nodes = Collections.emptyList();
     private Vault vault;
     private AppUpdates updates;
     private AlertDialog reportDialog;
     private String shownReport;
+    private PhoneDiagnosis.Probe directProbe = DirectProbe::run;
+    private PhoneDiagnosis phone;
+    private Future<?> phoneTask;
+    private Diagnostics beforeCheck;
     private int selected;
     private boolean busy;
     private Orbit power;
@@ -248,20 +263,23 @@ public final class MainActivity extends Activity {
         reportDialog = new AlertDialog.Builder(this).setTitle("连接诊断")
                 .setMessage("正在读取…")
                 .setPositiveButton("关闭", null)
-                .setNegativeButton("重新检测", null)
+                .setNegativeButton("一键检测", null)
                 .setNeutralButton("复制报告", null).create();
         reportDialog.setOnDismissListener(d -> {
+            if (phoneTask != null) phoneTask.cancel(true);
+            phoneTask = null;
+            phone = null;
+            beforeCheck = null;
             reportDialog = null;
             shownReport = null;
         });
         reportDialog.show();
-        reportDialog.getButton(AlertDialog.BUTTON_NEGATIVE).setOnClickListener(v -> {
-            recheck();
-            refreshDiagnosis();
-        });
+        reportDialog.getButton(AlertDialog.BUTTON_NEGATIVE).setOnClickListener(v -> runDiagnosis());
         reportDialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(v -> {
-            if (shownReport == null || (latestReport == null && lastFailure == null)) return;
-            String report = "云渡 " + updates.version + " · Android API " + Build.VERSION.SDK_INT + "\n" + completedReports();
+            refreshDiagnosis();
+            String completed = completedReports();
+            if (completed.isEmpty() || (phone != null && phone.running())) return;
+            String report = "云渡 " + updates.version + " · Android API " + Build.VERSION.SDK_INT + "\n" + completed;
             try {
                 getSystemService(ClipboardManager.class).setPrimaryClip(ClipData.newPlainText("云渡连接诊断", report));
                 toast("诊断已复制，不含节点地址和密码");
@@ -270,8 +288,45 @@ public final class MainActivity extends Activity {
         refreshDiagnosis();
     }
 
+    private Network activeNetwork() {
+        try { return getSystemService(ConnectivityManager.class).getActiveNetwork(); }
+        catch (RuntimeException denied) { return null; }
+    }
+
+    private void runDiagnosis() {
+        if (phone != null && phone.running()) return;
+        PhoneDiagnosis check = PhoneDiagnosis.capture(getSystemService(ConnectivityManager.class));
+        phone = check;
+        beforeCheck = latestReport;
+        recheck();
+        if (check.running()) {
+            phoneTask = CHECKS.submit(() -> {
+                DirectProbe.Result result;
+                try { result = directProbe.run(check.network); }
+                catch (RuntimeException e) { result = null; }
+                DirectProbe.Result response = result;
+                runOnUiThread(() -> {
+                    if (phone != check || isDestroyed() || isFinishing()) return;
+                    check.finish(activeNetwork(), response);
+                    refreshDiagnosis();
+                });
+            });
+        }
+        refreshDiagnosis();
+    }
+
     private String completedReports() {
-        String text = latestReport == null ? "" : "最近一次检测\n" + latestReport.text();
+        String text = "";
+        if (phone != null && !phone.running()) {
+            Diagnostics current = state != OFF && latestReport != beforeCheck ? latestReport : null;
+            text = phone.text(current);
+        }
+        if (latestReport != null) {
+            if (!text.isEmpty()) text += "\n\n";
+            text += (phone == null ? "最近一次检测" :
+                    latestReport == beforeCheck || state == OFF ? "上次节点检测" : "本次节点检测")
+                    + "\n" + latestReport.text();
+        }
         if (lastFailure != null && lastFailure != latestReport) {
             if (!text.isEmpty()) text += "\n\n";
             text += "上次异常\n" + lastFailure.text();
@@ -281,19 +336,27 @@ public final class MainActivity extends Activity {
 
     private void refreshDiagnosis() {
         if (reportDialog == null) return;
-        String text = "";
-        if (state == WAITING) text = "手机暂无可用网络，恢复后会自动检测。";
-        else if (state == OFF) text = "VPN 已断开。连接节点后会自动检测。";
-        else if (inspecting) text = "正在检测当前网络和节点，请稍候…";
-        else if (latestReport == null) text = message;
+        if (phone != null && phone.network != null) {
+            phone.checkNetwork(activeNetwork());
+            if (!phone.running() && phoneTask != null && !phoneTask.isDone()) phoneTask.cancel(true);
+        }
+        boolean checking = phone != null && phone.running();
+        String text = phone == null ? "点「一键检测」将直连 223.5.5.5 和百度，不经过节点。开启云渡时还会复查节点。" : "";
+        if (checking) text = phone.text(null);
+        String note = "";
+        if (state == WAITING) note = "手机暂无可用网络，恢复后会自动检测。";
+        else if (state == OFF) note = "云渡未连接，可单独检测手机直连。";
+        else if (inspecting) note = "正在检测节点，请稍候…";
+        else if (latestReport == null) note = message;
+        if (!note.isEmpty()) text += (text.isEmpty() ? "" : "\n\n") + note;
         String completed = completedReports();
         if (!completed.isEmpty()) text += (text.isEmpty() ? "" : "\n\n") + completed;
         if (!text.equals(shownReport)) {
             reportDialog.setMessage(text);
             shownReport = text;
         }
-        reportDialog.getButton(AlertDialog.BUTTON_NEGATIVE).setEnabled(canCheck());
-        reportDialog.getButton(AlertDialog.BUTTON_NEUTRAL).setEnabled(latestReport != null || lastFailure != null);
+        reportDialog.getButton(AlertDialog.BUTTON_NEGATIVE).setEnabled(!checking);
+        reportDialog.getButton(AlertDialog.BUTTON_NEUTRAL).setEnabled(!checking && !completed.isEmpty());
     }
 
     private void toast(String text) { Toast.makeText(this,text,Toast.LENGTH_SHORT).show(); }
@@ -494,16 +557,53 @@ public final class MainActivity extends Activity {
             importNodes(() -> ImportText.read(getContentResolver().openInputStream(uri)));
         }
         if (code==VPN) connect();
+        if (code==EXPORT_CHECK && data!=null && data.getData()!=null) exportCheck(data.getData());
+    }
+
+    private void chooseExport() {
+        Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT)
+                .addCategory(Intent.CATEGORY_OPENABLE).setType("application/zip")
+                .putExtra(Intent.EXTRA_TITLE, "Yundu-Hotspot.zip");
+        try { startActivityForResult(intent, EXPORT_CHECK); }
+        catch (RuntimeException e) { toast("找不到文件保存工具"); }
+    }
+
+    private void exportCheck(Uri uri) {
+        IO.execute(() -> {
+            try (OutputStream out = getContentResolver().openOutputStream(uri)) {
+                if (out == null) throw new IOException();
+                writeCheck(out);
+                runOnUiThread(() -> toast("已导出，传到 Windows 电脑后解压并双击运行"));
+            } catch (IOException | RuntimeException e) {
+                runOnUiThread(() -> toast("导出失败，请换个保存位置"));
+            }
+        });
+    }
+
+    // The archive only contains the fixed Windows script, never a profile or report.
+    void writeCheck(OutputStream out) throws IOException {
+        String file = "Yundu-Hotspot.cmd";
+        try (BufferedReader in = new BufferedReader(new InputStreamReader(
+                getAssets().open(file), StandardCharsets.UTF_8));
+             ZipOutputStream zip = new ZipOutputStream(out)) {
+            zip.putNextEntry(new ZipEntry(file));
+            String line;
+            while ((line = in.readLine()) != null)
+                zip.write((line + "\r\n").getBytes(StandardCharsets.UTF_8));
+            zip.closeEntry();
+        }
     }
 
     private void help() {
-        new AlertDialog.Builder(this).setTitle("从 Clash Verge 导入")
+        new AlertDialog.Builder(this).setTitle("使用帮助")
                 .setMessage("1   在手机上复制 Clash 配置文字、单个节点或 HTTPS 订阅地址。点「导入配置」或「管理配置」，选择「从剪贴板导入」，确认后点「导入」。也可以选择配置文件。\n\n"
                         +"2   导入后选择节点，点电源键并允许系统 VPN 请求。仅使用所选节点，不执行原分流规则。\n\n"
-                        +"3   切换 Wi-Fi 和移动数据时会自动重连。待验证时 VPN 仍在运行。点「连接诊断」查看失败步骤、重新检测或复制不含节点地址和密码的报告。\n\n"
+                        +"3   切换 Wi-Fi 和移动数据时会自动重连。待验证时 VPN 仍在运行。点「连接诊断」→「一键检测」对比手机直连和节点，完成后可复制报告。\n\n"
+                        +"4   电脑连手机热点后无法上网时，可导出 Windows 检测脚本。把 ZIP 传到电脑，退出 Clash，解压后双击运行。手机无法直接检测电脑端的网络。\n\n"
                         +"请信任你的节点运营方。运行期间其他应用的 IPv4 流量交由它转发，IPv6 被阻止。断开后恢复普通网络。\n\n"
                         +"在首页底部点「版本更新」，可检查 GitHub 新版本或关闭自动检查。\n\n"
                         +"云渡 " + updates.version + "    ·    Mihomo v1.19.36 (GPLv3)\nSnakeYAML 2.3 (Apache 2.0)")
+                .setNegativeButton("导出电脑检测脚本", (d, i) -> chooseExport())
                 .setPositiveButton("知道了",null).show();
     }
 }

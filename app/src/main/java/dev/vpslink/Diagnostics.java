@@ -106,6 +106,9 @@ final class Diagnostics {
         time = new SimpleDateFormat("HH:mm:ss", Locale.ROOT).format(new Date());
     }
 
+    boolean onNetwork(String name) { return network.equals(name); }
+    boolean passed() { return result.delay > 0; }
+
     private String networkStatus() {
         switch (validation) {
             case VALIDATED: return "系统已验证";
