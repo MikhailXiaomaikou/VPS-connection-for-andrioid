@@ -1,0 +1,73 @@
+name: Android APK
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: [updates.txt]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: android-release-main
+  cancel-in-progress: false
+
+jobs:
+  android:
+    if: github.repository == 'MikhailXiaomaikou/VPS-connection-for-andrioid' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      GOMAXPROCS: '4'
+      NDK_VERSION: 27.2.12479018
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version: '1.26.12'
+          cache-dependency-path: core/go.sum
+      - name: Use JDK 21, SDK 35 and NDK r27c
+        run: |
+          echo "JAVA_HOME=$JAVA_HOME_21_X64" >> "$GITHUB_ENV"
+          echo "$JAVA_HOME_21_X64/bin" >> "$GITHUB_PATH"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            'platforms;android-35' 'build-tools;35.0.0' "ndk;$NDK_VERSION"
+      - name: Check versions and run tests
+        run: |
+          python3 -B tests/release_test.py
+          ./release.py --next "$GITHUB_RUN_NUMBER"
+          ./build.sh test
+          (cd core && go mod verify)
+      - name: Build both Android architectures
+        env:
+          VPSLINK_UNSIGNED: '1'
+        run: |
+          ./build.sh arm64-v8a
+          ./build.sh x86_64
+      - name: Sign APKs with the original key
+        id: signing
+        env:
+          VPSLINK_KEYSTORE_B64: ${{ secrets.VPSLINK_KEYSTORE_B64 }}
+          VPSLINK_STOREPASS: ${{ secrets.VPSLINK_STOREPASS }}
+        run: |
+          if [[ -z "$VPSLINK_KEYSTORE_B64" ]]; then
+            echo "::warning::Build passed but publishing is disabled. Set VPSLINK_KEYSTORE_B64 and run Android APK on main."
+            echo "未配置签名密钥，仅完成测试和编译。设置 VPSLINK_KEYSTORE_B64 后请手动运行一次。" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          ./ci/sign.sh
+          echo 'signed=true' >> "$GITHUB_OUTPUT"
+      - name: Check certificate, package, versions, architectures and hashes
+        if: steps.signing.outputs.signed == 'true'
+        run: |
+          ./release.py --release
+          java -cp build/tests dev.vpslink.UpdateFeedTest build/updates.txt build
+      - name: Publish APKs and update the phone feed
+        if: steps.signing.outputs.signed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./ci/publish.sh
