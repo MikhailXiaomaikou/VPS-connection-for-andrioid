@@ -216,7 +216,7 @@ func testTunnel(t *testing.T, shadowsocks bool) {
 	}
 	requests := make(chan error, 2)
 	go func() {
-		for range 2 {
+		for round := range 2 {
 			// The primary probe fails. Only the fallback and the data request succeed.
 			bad, err := proxy.Accept()
 			if err != nil {
@@ -229,6 +229,13 @@ func testTunnel(t *testing.T, shadowsocks bool) {
 				return
 			}
 			requests <- serveRequest(proxy, "vpslink.test", "GET", cipher)
+			if round == 0 {
+				// A manual recheck on the same TUN now succeeds on the first site.
+				if err := serveRequest(proxy, "unavailable.test", "HEAD", cipher); err != nil {
+					requests <- err
+					return
+				}
+			}
 		}
 	}()
 
@@ -268,11 +275,15 @@ func testTunnel(t *testing.T, shadowsocks bool) {
 	}
 	checkPath := func(generation, network int64) {
 		t.Helper()
-		for lines.Scan() && strings.HasPrefix(lines.Text(), "STATS ") {
+		for lines.Scan() && (strings.HasPrefix(lines.Text(), "STATS ") || strings.HasPrefix(lines.Text(), "CHECK ")) {
 		}
 		var gen, ms int64
 		if _, err := fmt.Sscanf(lines.Text(), "PROBE %d %d", &gen, &ms); err != nil || gen != generation || ms < 1 || activeNetwork.Load() != network {
 			t.Fatalf("probe failed: %q (%v)", lines.Text(), lines.Err())
+		}
+		fields := strings.Fields(lines.Text())
+		if len(fields) != 14 || fields[3] != "4" || fields[9] != "4" || fields[10] != "204" {
+			t.Fatalf("missing successful fallback in diagnostic: %s", lines.Text())
 		}
 		checkTunnel(t, device)
 		select {
@@ -285,6 +296,13 @@ func testTunnel(t *testing.T, shadowsocks bool) {
 		}
 	}
 	checkPath(1, 100)
+	send(-1, 1)
+	for lines.Scan() && (strings.HasPrefix(lines.Text(), "STATS ") || strings.HasPrefix(lines.Text(), "CHECK ")) {
+	}
+	fields := strings.Fields(lines.Text())
+	if len(fields) != 14 || fields[1] != "1" || fields[4] != "4" || fields[5] != "204" || fields[9] != "0" {
+		t.Fatalf("manual recheck failed: %s", lines.Text())
+	}
 	// Lose Wi-Fi, ignore an outdated event, then use mobile data without replacing the TUN.
 	send(2, offline)
 	for activeNetwork.Load() != offline {
@@ -293,6 +311,7 @@ func testTunnel(t *testing.T, shadowsocks bool) {
 		}
 	}
 	send(1, 100)
+	send(-1, 1)
 	send(3, 200)
 	checkPath(3, 200)
 	var up, down int64

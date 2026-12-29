@@ -77,6 +77,24 @@ public final class UplinkTest {
         verify(3, cell);
     }
 
+    @Test public void validationDoesNotReconnectOrOverwriteNewerNetwork() throws Exception {
+        available(wifi, TRANSPORT_WIFI);
+        assertEquals(Uplink.Validation.UNCONFIRMED, tracker.validation);
+        NetworkCapabilities caps = ShadowNetworkCapabilities.newInstance();
+        shadowOf(caps).addTransportType(TRANSPORT_WIFI);
+        shadowOf(caps).addCapability(NET_CAPABILITY_INTERNET);
+        shadowOf(caps).addCapability(NET_CAPABILITY_VALIDATED);
+        tracker.onCapabilitiesChanged(wifi, caps);
+        assertEquals(Uplink.Validation.VALIDATED, tracker.validation);
+        verify(1, wifi);
+        available(cell, TRANSPORT_CELLULAR);
+        tracker.onCapabilitiesChanged(wifi, caps);
+        assertEquals(Uplink.Validation.UNCONFIRMED, tracker.validation);
+        verify(2, cell);
+        tracker.onLost(cell);
+        assertEquals(Uplink.Validation.UNKNOWN, tracker.validation);
+    }
+
     @Test public void neverBindToVpnOrReactAfterClose() throws Exception {
         available(wifi, TRANSPORT_WIFI);
         available(ShadowNetwork.newInstance(200), TRANSPORT_VPN);

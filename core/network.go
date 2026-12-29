@@ -67,11 +67,6 @@ func changeNetwork(cfg *config.Config, data []byte, path networkPath) error {
 	return nil
 }
 
-type probeResult struct {
-	generation int64
-	delay      int
-}
-
 // Return only coarse failure classes. Neither the node address nor native
 // error text should ever be sent to the UI. None identifies a specific cause.
 func failure(err error) int {
@@ -80,12 +75,18 @@ func failure(err error) int {
 	var op *net.OpError
 	var timeout net.Error
 	switch {
-	case errors.As(err, &dns):
+	case errors.As(err, &dns), errors.Is(err, resolver.ErrIPNotFound):
 		return -1
 	case errors.As(err, &cert):
 		return -2
 	case errors.Is(err, syscall.ECONNRESET):
 		return -3
+	case errors.Is(err, syscall.ECONNREFUSED):
+		return -7
+	case errors.Is(err, syscall.ENETUNREACH), errors.Is(err, syscall.EHOSTUNREACH), errors.Is(err, syscall.ENETDOWN):
+		return -8
+	case errors.Is(err, resolver.ErrIPv6Disabled), errors.Is(err, resolver.ErrIPVersion):
+		return -9
 	case errors.Is(err, context.DeadlineExceeded), errors.As(err, &timeout) && timeout.Timeout():
 		return -4
 	case errors.As(err, &op) && op.Op == "dial":
@@ -94,27 +95,6 @@ func failure(err error) int {
 		return -6
 	}
 	return 0
-}
-
-func probe(ctx context.Context, proxy C.Proxy, urls []string) int {
-	result := 0
-	for i, url := range urls {
-		if ctx.Err() != nil {
-			break
-		}
-		attempt, stop := context.WithTimeout(ctx, 5*time.Second)
-		ms, err := proxy.URLTest(attempt, url, nil)
-		stop()
-		if err == nil && ms != 0 {
-			return int(ms)
-		}
-		if code := failure(err); i == 0 {
-			result = code
-		} else if result != code {
-			result = 0
-		}
-	}
-	return result
 }
 
 func monitor(conn *net.UnixConn, server *net.UnixListener, cfg *config.Config, node []byte, path networkPath, urls []string) error {
@@ -149,6 +129,7 @@ func monitor(conn *net.UnixConn, server *net.UnixListener, cfg *config.Config, n
 	defer check.Stop()
 	results := make(chan probeResult, 1)
 	failures := 0
+	running := false
 	for {
 		select {
 		case <-ctx.Done():
@@ -160,6 +141,12 @@ func monitor(conn *net.UnixConn, server *net.UnixListener, cfg *config.Config, n
 			}
 			go serveUpdate(route, request, updateClient(cfg.Proxies["EXIT"]))
 		case next := <-changes:
+			// A negative generation requests a check on the current path.
+			// Coalesce taps while measuring, and drop taps for old networks.
+			if next.Generation == -1 && next.Handle == path.Generation && !running && path.Handle != offline {
+				check.Reset(0)
+				continue
+			}
 			if next.Generation <= path.Generation {
 				continue
 			}
@@ -167,6 +154,7 @@ func monitor(conn *net.UnixConn, server *net.UnixListener, cfg *config.Config, n
 			route, stopRoute = context.WithCancel(ctx)
 			check.Stop()
 			path = next
+			running = false
 			failures = 0
 			if err := changeNetwork(cfg, node, path); err != nil {
 				return err
@@ -175,11 +163,16 @@ func monitor(conn *net.UnixConn, server *net.UnixListener, cfg *config.Config, n
 				check.Reset(0)
 			}
 		case <-check.C:
-			if path.Handle == offline {
+			if path.Handle == offline || running {
 				continue
 			}
+			running = true
+			if _, err := fmt.Fprintln(conn, "CHECK", path.Generation); err != nil {
+				return err
+			}
 			go func(attempt context.Context, proxy C.Proxy, gen int64) {
-				r := probeResult{gen, probe(attempt, proxy, urls)}
+				r := probe(attempt, proxy, urls)
+				r.generation = gen
 				select {
 				case results <- r:
 				case <-attempt.Done():
@@ -189,7 +182,8 @@ func monitor(conn *net.UnixConn, server *net.UnixListener, cfg *config.Config, n
 			if r.generation != path.Generation {
 				continue
 			}
-			if _, err := fmt.Fprintf(conn, "PROBE %d %d\n", r.generation, r.delay); err != nil {
+			running = false
+			if _, err := io.WriteString(conn, r.line()); err != nil {
 				return err
 			}
 			if r.delay > 0 {

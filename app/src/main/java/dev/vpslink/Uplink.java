@@ -43,6 +43,9 @@ final class Uplink extends ConnectivityManager.NetworkCallback {
     private ConnectivityManager manager;
     private Network pending;
     private boolean closed;
+    enum Validation { UNKNOWN, VALIDATED, CAPTIVE, UNCONFIRMED }
+    // Validation changes alone must not disconnect live sockets.
+    Validation validation = Validation.UNKNOWN;
     volatile Path path = new Path(0, null, "默认网络", false);
 
     Uplink(Runnable onChange) {
@@ -74,6 +77,8 @@ final class Uplink extends ConnectivityManager.NetworkCallback {
     @Override public void onCapabilitiesChanged(Network network, NetworkCapabilities caps) {
         if (closed || !network.equals(pending) || caps == null
                 || caps.hasTransport(TRANSPORT_VPN) || !caps.hasCapability(NET_CAPABILITY_INTERNET)) return;
+        validation = caps.hasCapability(NET_CAPABILITY_CAPTIVE_PORTAL) ? Validation.CAPTIVE
+                : caps.hasCapability(NET_CAPABILITY_VALIDATED) ? Validation.VALIDATED : Validation.UNCONFIRMED;
         String label = caps.hasTransport(TRANSPORT_CELLULAR) ? "移动数据"
                 : caps.hasTransport(TRANSPORT_WIFI) ? "Wi-Fi" : "网络";
         select(network, label);
@@ -86,6 +91,7 @@ final class Uplink extends ConnectivityManager.NetworkCallback {
     }
 
     private void select(Network network, String name) {
+        if (network == null) validation = Validation.UNKNOWN;
         if (Objects.equals(network, path.network) && name.equals(path.name)) return;
         path = new Path(path.generation + 1, network, name, network == null);
         onChange.run();

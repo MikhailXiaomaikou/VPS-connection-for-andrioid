@@ -39,6 +39,8 @@ public final class MainActivity extends Activity {
     private List<Profiles.Node> nodes = Collections.emptyList();
     private Vault vault;
     private AppUpdates updates;
+    private AlertDialog reportDialog;
+    private String shownReport;
     private int selected;
     private boolean busy;
     private Orbit power;
@@ -106,6 +108,9 @@ public final class MainActivity extends Activity {
         TextView brand = label("  云渡",23,INK,true);
         brand.setGravity(Gravity.START);
         add(header,brand,0,WRAP,0,1);
+        TextView diagnose = label("连接诊断",14,TEAL,true);
+        diagnose.setOnClickListener(v -> diagnosis());
+        add(header,diagnose,76,48,0,0);
         TextView info = label("使用帮助",14,TEAL,true);
         info.setOnClickListener(v -> help());
         add(header,info,76,48,0,0);
@@ -208,7 +213,7 @@ public final class MainActivity extends Activity {
         detail.setText(active ? (state == STARTING ? "点击电源键取消" : message)
                 : busy ? "正在读取配置…" : empty ? "请先导入 Clash 配置" : "点击电源键连接");
         boolean failed = state == UNVERIFIED;
-        error.setText(failed ? "无法上网？排查连接  ›" : message);
+        error.setText(failed ? (inspecting ? "正在复查 · 查看自动诊断  ›" : "查看自动诊断和建议  ›") : message);
         error.setClickable(failed);
         error.setMinHeight(failed ? dp(48) : 0);
         error.setVisibility(failed || (!active && !message.isEmpty()) ? View.VISIBLE : View.GONE);
@@ -223,6 +228,7 @@ public final class MainActivity extends Activity {
         importButton.setText(empty ? "＋  导入配置" : "管理配置");
         importButton.setEnabled(!busy && !active);
         importButton.setAlpha(importButton.isEnabled()?1:.5f);
+        refreshDiagnosis();
     }
 
     private final Runnable refresh = new Runnable() {
@@ -230,14 +236,60 @@ public final class MainActivity extends Activity {
     };
     @Override protected void onResume() { super.onResume(); refresh.run(); updates.resume(); }
     @Override protected void onPause() { updates.pause(); timer.removeCallbacks(refresh); super.onPause(); }
-    @Override protected void onDestroy() { updates.destroy(); super.onDestroy(); }
+    @Override protected void onDestroy() {
+        if (reportDialog != null) reportDialog.dismiss();
+        updates.destroy();
+        super.onDestroy();
+    }
 
     private void diagnosis() {
-        new AlertDialog.Builder(this).setTitle("排查连接")
-                .setMessage(message + "\n\n两次检测均未通过，VPN 仍在运行。若网页能打开，可先核对出口 IP，检测站点可能暂时不可用。"
-                        + "\n\n若网页打不开，先断开 VPN，用移动数据确认能正常上网，再试同一节点。"
-                        + "\n\n若只在流量下失败，可断开后点「当前节点」换另一条线路对比。运营商路由、网络过滤（GFW）或服务器设置都可能导致超时或重置，单凭检测无法确定原因。")
-                .setPositiveButton("知道了", null).show();
+        if (reportDialog != null) return;
+        shownReport = null;
+        reportDialog = new AlertDialog.Builder(this).setTitle("连接诊断")
+                .setMessage("正在读取…")
+                .setPositiveButton("关闭", null)
+                .setNegativeButton("重新检测", null)
+                .setNeutralButton("复制报告", null).create();
+        reportDialog.setOnDismissListener(d -> {
+            reportDialog = null;
+            shownReport = null;
+        });
+        reportDialog.show();
+        reportDialog.getButton(AlertDialog.BUTTON_NEGATIVE).setOnClickListener(v -> {
+            recheck();
+            refreshDiagnosis();
+        });
+        reportDialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(v -> {
+            if (shownReport == null || (latestReport == null && lastFailure == null)) return;
+            String report = "云渡 " + updates.version + " · Android API " + Build.VERSION.SDK_INT + "\n" + shownReport;
+            try {
+                getSystemService(ClipboardManager.class).setPrimaryClip(ClipData.newPlainText("云渡连接诊断", report));
+                toast("诊断已复制，不含节点地址和密码");
+            } catch (SecurityException ignored) { toast("系统不允许复制到剪贴板"); }
+        });
+        refreshDiagnosis();
+    }
+
+    private void refreshDiagnosis() {
+        if (reportDialog == null) return;
+        String text = "";
+        if (state == WAITING) text = "手机暂无可用网络，恢复后会自动检测。";
+        else if (state == OFF) text = "VPN 已断开。连接节点后会自动检测。";
+        else if (inspecting) text = "正在检测当前网络和节点，请稍候…";
+        else if (latestReport == null) text = message;
+        if (latestReport != null) {
+            if (!text.isEmpty()) text += "\n\n最近一次检测\n";
+            text += latestReport.text();
+        }
+        if (lastFailure != null && lastFailure != latestReport) {
+            text += "\n\n上次异常\n" + lastFailure.text();
+        }
+        if (!text.equals(shownReport)) {
+            reportDialog.setMessage(text);
+            shownReport = text;
+        }
+        reportDialog.getButton(AlertDialog.BUTTON_NEGATIVE).setEnabled(canCheck());
+        reportDialog.getButton(AlertDialog.BUTTON_NEUTRAL).setEnabled(latestReport != null || lastFailure != null);
     }
 
     private void toast(String text) { Toast.makeText(this,text,Toast.LENGTH_SHORT).show(); }
@@ -266,7 +318,10 @@ public final class MainActivity extends Activity {
     private void select(int i) {
         selected = i;
         getPreferences(0).edit().putInt("index",i).apply();
-        if (state == OFF) message = "";
+        if (state == OFF) {
+            message = "";
+            latestReport = lastFailure = null;
+        }
         render();
     }
 
@@ -441,7 +496,7 @@ public final class MainActivity extends Activity {
         new AlertDialog.Builder(this).setTitle("从 Clash Verge 导入")
                 .setMessage("1   在手机上复制 Clash 配置文字、单个节点或 HTTPS 订阅地址。点「导入配置」或「管理配置」，选择「从剪贴板导入」，确认后点「导入」。也可以选择配置文件。\n\n"
                         +"2   导入后选择节点，点电源键并允许系统 VPN 请求。仅使用所选节点，不执行原分流规则。\n\n"
-                        +"3   切换 Wi-Fi 和移动数据时会自动重连。已连接表示经节点的 HTTPS 检测成功。待验证时 VPN 仍在运行，若持续无法上网，请断开后尝试其他节点。\n\n"
+                        +"3   切换 Wi-Fi 和移动数据时会自动重连。待验证时 VPN 仍在运行。点「连接诊断」查看失败步骤、重新检测或复制不含节点地址和密码的报告。\n\n"
                         +"请信任你的节点运营方。运行期间其他应用的 IPv4 流量交由它转发，IPv6 被阻止。断开后恢复普通网络。\n\n"
                         +"在首页底部点「版本更新」，可检查 GitHub 新版本或关闭自动检查。\n\n"
                         +"云渡 " + updates.version + "    ·    Mihomo v1.19.36 (GPLv3)\nSnakeYAML 2.3 (Apache 2.0)")

@@ -28,7 +28,9 @@ func TestProbeErrors(t *testing.T) {
 		-2: &tls.CertificateVerificationError{Err: errors.New("certificate")},
 		-3: syscall.ECONNRESET,
 		-4: context.DeadlineExceeded,
-		-5: &net.OpError{Op: "dial", Err: syscall.ECONNREFUSED},
+		-5: &net.OpError{Op: "dial", Err: errors.New("other")},
+		-7: &net.OpError{Op: "dial", Err: syscall.ECONNREFUSED},
+		-8: syscall.ENETUNREACH,
 		-6: io.EOF,
 		0:  errors.New("unknown"),
 	} {

@@ -163,6 +163,68 @@ public class UpdatesTest {
             TunnelService.message = message;
         }
     }
+    private Diagnostics diagnostic(String wire) {
+        Diagnostics.Result parsed = Diagnostics.Result.parse(wire);
+        assertNotNull(parsed);
+        return new Diagnostics(parsed, "移动数据", Uplink.Validation.VALIDATED, "ss", true);
+    }
+    @Test public void distinctStagesAndNoRawErrorsInReport() {
+        Diagnostics entry = diagnostic("PROBE 7 -4 4 1 -4 0 0 5000 1 -4 0 0 9000");
+        assertEquals("连接节点超时", entry.summary());
+        assertTrue(entry.text().contains("Wi-Fi"));
+        assertTrue(entry.text().contains("无需 DNS 解析"));
+        assertTrue(entry.text().contains("系统已验证"));
+        Diagnostics tls = diagnostic("PROBE 7 -4 4 2 -4 26 0 5011 2 -4 38 0 9001");
+        assertEquals("TLS 握手超时", tls.summary());
+        assertTrue(tls.text().contains("SS 端口"));
+        assertTrue(tls.text().contains("节点 26 ms"));
+        Diagnostics web = diagnostic("PROBE 7 -4 4 3 -4 29 300 5005 3 -4 27 200 9001");
+        assertEquals("等待响应超时", web.summary());
+        assertTrue(web.text().contains("握手 300 ms"));
+        Diagnostics dns = diagnostic("PROBE 7 -4 -1 1 -4 0 0 5000 1 -4 0 0 9000");
+        assertEquals("节点域名解析失败", dns.summary());
+        Diagnostics backup = diagnostic("PROBE 7 345 4 2 -4 21 0 5000 4 204 60 240 345");
+        assertEquals("备用站点通过", backup.summary());
+        assertNull(Diagnostics.Result.parse("PROBE 7 -4 4 2 -4 26 sensitive 5011 2 -4 38 0 9001"));
+        assertNull(Diagnostics.Result.parse("PROBE 7 -4 4 2 -4 26 0 5011"));
+        assertNull(Diagnostics.Result.parse("PROBE 7 92 4 2 -4 26 0 5011 2 -4 38 0 9001"));
+    }
+    @Test public void reportRefreshesAndCopyExcludesRawDetails() {
+        int previous = TunnelService.state;
+        String previousMessage = TunnelService.message;
+        try {
+            TunnelService.state = TunnelService.UNVERIFIED;
+            TunnelService.message = "private-name user secret 192.0.2.33:1234";
+            TunnelService.latestReport = TunnelService.lastFailure =
+                    diagnostic("PROBE 9 -4 4 1 -4 0 0 5001 1 -4 0 0 9003");
+            ReflectionHelpers.callInstanceMethod(app,"render");
+            TextView help = getField(app,"error");
+            assertTrue(help.performClick());
+            AlertDialog live = dialog();
+            assertTrue(shadowOf(live).getMessage().toString().contains("连接节点超时"));
+            assertEquals("复制报告", live.getButton(-3).getText().toString());
+            click(live, -3);
+            ClipboardManager clipboard = app.getSystemService(ClipboardManager.class);
+            String copy = clipboard.getPrimaryClip().getItemAt(0).getText().toString();
+            assertTrue(copy.contains("移动数据"));
+            assertTrue(copy.contains("9003 ms"));
+            assertFalse(copy.contains("192.0.2.33"));
+            assertFalse(copy.contains("secret"));
+            assertFalse(copy.contains("private-name"));
+            TunnelService.state = TunnelService.ONLINE;
+            TunnelService.latestReport = diagnostic("PROBE 9 340 4 4 204 10 100 340 0 0 0 0 0");
+            ReflectionHelpers.callInstanceMethod(app,"render");
+            String updated = shadowOf(live).getMessage().toString();
+            assertTrue(updated.contains("检测通过"));
+            assertTrue(updated.contains("上次异常"));
+            assertTrue(updated.contains("连接节点超时"));
+            click(live, -1);
+        } finally {
+            TunnelService.latestReport = TunnelService.lastFailure = null;
+            TunnelService.state = previous;
+            TunnelService.message = previousMessage;
+        }
+    }
     @Test public void cachedNewVersionAndPreference() {
         assertEquals(View.VISIBLE,banner.getVisibility());
         assertTrue(banner.getText().toString().contains("99.0"));

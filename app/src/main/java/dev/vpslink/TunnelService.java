@@ -22,6 +22,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
+import java.util.concurrent.atomic.AtomicLong;
 
 public final class TunnelService extends VpnService {
     static final String STOP = "dev.vpslink.STOP";
@@ -30,6 +31,18 @@ public final class TunnelService extends VpnService {
     static volatile int state;
     static volatile long since, up, down;
     static volatile String message = "";
+    // Only the main thread publishes or reads these session diagnostics.
+    static Diagnostics latestReport, lastFailure;
+    static boolean inspecting;
+    private static Runnable requestCheck;
+
+    static boolean canCheck() {
+        return requestCheck != null && !inspecting && (state == ONLINE || state == UNVERIFIED);
+    }
+
+    static void recheck() {
+        if (canCheck()) requestCheck.run();
+    }
     private static volatile String updateSocket;
     private final Handler main = new Handler(Looper.getMainLooper());
     private Session current;
@@ -70,6 +83,8 @@ public final class TunnelService extends VpnService {
             getSystemService(NotificationManager.class).createNotificationChannel(
                     new NotificationChannel("vpn", "VPN 连接", NotificationManager.IMPORTANCE_LOW));
             message = "";
+            latestReport = lastFailure = null;
+            inspecting = true;
             since = up = down = 0;
             state = STARTING;
             startForeground(1, notification("正在建立 VPN"));
@@ -101,6 +116,8 @@ public final class TunnelService extends VpnService {
 
     private void release() {
         updateSocket = null;
+        requestCheck = null;
+        inspecting = false;
         if (current != null) current.cancel();
         current = null;
         state = OFF;
@@ -118,6 +135,9 @@ public final class TunnelService extends VpnService {
             case -4: return "连接超时";
             case -5: return "无法建立连接";
             case -6: return "连接提前关闭";
+            case -7: return "连接被拒绝";
+            case -8: return "网络不可达";
+            case -9: return "IP 版本不兼容";
             default: return "两个检测站点均未连通";
         }
     }
@@ -127,6 +147,9 @@ public final class TunnelService extends VpnService {
         volatile Process child;
         volatile boolean cancelled;
         final Uplink uplink = new Uplink(this::networkChanged);
+        final AtomicLong requested = new AtomicLong(-1);
+        String protocol;
+        boolean wifiPassed, cellularPassed;
         boolean ready;
 
         Session(int index) { this.index = index; }
@@ -149,6 +172,8 @@ public final class TunnelService extends VpnService {
         private void networkChanged() {
             if (current != this || !ready) return;
             Uplink.Path path = uplink.path;
+            latestReport = null;
+            inspecting = !path.offline;
             try { setUnderlyingNetworks(path.underlying()); }
             catch (RuntimeException ignored) { /* VPN may have just been revoked. */ }
             if (path.offline) update(WAITING, "网络已断开，恢复后将自动重连");
@@ -159,16 +184,30 @@ public final class TunnelService extends VpnService {
             if (current != this) return;
             updateSocket = address;
             ready = true;
+            requestCheck = () -> {
+                inspecting = true;
+                requested.set(uplink.path.generation);
+            };
             since = SystemClock.elapsedRealtime();
             if (initial != uplink.path || initial.offline) networkChanged();
             else update(CHECKING, initial.name + "  ·  正在验证节点");
         }
 
-        private void probe(long generation, int delay) {
+        private void probe(Diagnostics.Result result) {
             Uplink.Path path = uplink.path;
-            if (current != this || !ready || path.offline || path.generation != generation) return;
-            if (delay > 0) update(ONLINE, path.name + "  ·  节点检测通过  ·  " + delay + " ms");
-            else update(UNVERIFIED, path.name + "  ·  " + failureReason(delay) + "，正在重试");
+            if (current != this || !ready || path.offline || path.generation != result.generation) return;
+            inspecting = false;
+            boolean wifi = path.name.equals("Wi-Fi"), cellular = path.name.equals("移动数据");
+            latestReport = new Diagnostics(result, path.name, uplink.validation, protocol,
+                    (cellular && wifiPassed) || (wifi && cellularPassed));
+            if (result.delay > 0) {
+                wifiPassed |= wifi;
+                cellularPassed |= cellular;
+                update(ONLINE, path.name + "  ·  节点检测通过  ·  " + result.delay + " ms");
+            } else {
+                lastFailure = latestReport;
+                update(UNVERIFIED, path.name + "  ·  " + latestReport.summary() + "，正在重试");
+            }
         }
 
         @Override public void run() {
@@ -177,6 +216,7 @@ public final class TunnelService extends VpnService {
             String address = "vpslink-" + java.util.UUID.randomUUID();
             try {
                 Profiles.Node node = new Vault(TunnelService.this).load().get(index);
+                protocol = node.type;
                 if (cancelled) return;
                 error = "无法启动内核，请检查手机架构或重新安装。";
                 if (!home.mkdir()) throw new IOException();
@@ -225,6 +265,11 @@ public final class TunnelService extends VpnService {
                             latest.write(output);
                             sentPath = latest;
                         }
+                        if (requested.getAndSet(-1) == latest.generation && !latest.offline) {
+                            output.writeLong(-1);
+                            output.writeLong(latest.generation);
+                            output.flush();
+                        }
                         if (line.equals("CONFIG")) {
                             error = "节点参数不完整或不受支持，请切换节点。";
                             break;
@@ -233,11 +278,14 @@ public final class TunnelService extends VpnService {
                             break;
                         } else if (line.equals("READY")) {
                             main.post(() -> started(initial, address));
+                        } else if (line.startsWith("CHECK ")) {
+                            long generation = Long.parseLong(line.substring(6));
+                            main.post(() -> {
+                                if (current == this && uplink.path.generation == generation) inspecting = true;
+                            });
                         } else if (line.startsWith("PROBE ")) {
-                            String[] fields = line.split(" ");
-                            long generation = Long.parseLong(fields[1]);
-                            int delay = Integer.parseInt(fields[2]);
-                            main.post(() -> probe(generation, delay));
+                            Diagnostics.Result result = Diagnostics.Result.parse(line);
+                            if (result != null) main.post(() -> probe(result));
                         } else if (line.startsWith("STATS ")) {
                             String[] fields = line.split(" ");
                             long sent = Long.parseLong(fields[1]), received = Long.parseLong(fields[2]);
