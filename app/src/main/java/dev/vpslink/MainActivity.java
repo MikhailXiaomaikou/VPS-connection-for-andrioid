@@ -200,7 +200,7 @@ public final class MainActivity extends Activity {
         boolean active = state != OFF, empty = nodes.isEmpty();
         power.setState(state);
         power.setContentDescription(active ? "断开 VPN" : empty ? "导入配置" : "连接 VPN");
-        String[] states = {"未连接","正在连接","正在检测","已连接","待验证"};
+        String[] states = {"未连接","正在连接","正在检测","已连接","待验证","等待网络","正在重连"};
         status.setText(states[state]);
         detail.setText(active ? (state == STARTING ? "点击电源键取消" : message)
                 : busy ? "正在读取配置…" : empty ? "请先导入 Clash 配置" : "点击电源键连接");
@@ -427,7 +427,7 @@ public final class MainActivity extends Activity {
         new AlertDialog.Builder(this).setTitle("从 Clash Verge 导入")
                 .setMessage("1   在手机上复制 Clash 配置文字、单个节点或 HTTPS 订阅地址。点「导入配置」或「管理配置」，选择「从剪贴板导入」，确认后点「导入」。也可以选择配置文件。\n\n"
                         +"2   导入后选择节点，点电源键并允许系统 VPN 请求。仅使用所选节点，不执行原分流规则。\n\n"
-                        +"3   已连接表示通过节点访问 gstatic 的 HTTPS 检测成功。待验证时 VPN 仍在运行。点电源键或通知栏的「断开」退出。\n\n"
+                        +"3   切换 Wi-Fi 和移动数据时会自动重连。已连接表示经节点的 HTTPS 检测成功。待验证时 VPN 仍在运行，若持续无法上网，请断开后尝试其他节点。\n\n"
                         +"请信任你的节点运营方。运行期间其他应用的 IPv4 流量交由它转发，IPv6 被阻止。断开后恢复普通网络。\n\n"
                         +"在首页底部点「版本更新」，可检查 GitHub 新版本或关闭自动检查。\n\n"
                         +"云渡 " + updates.version + "    ·    Mihomo v1.19.36 (GPLv3)\nSnakeYAML 2.3 (Apache 2.0)")

@@ -4,7 +4,6 @@
 package main
 
 import (
-	"context"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -21,10 +20,9 @@ import (
 	"github.com/metacubex/mihomo/hub/executor"
 	"github.com/metacubex/mihomo/listener"
 	"github.com/metacubex/mihomo/log"
-	"github.com/metacubex/mihomo/tunnel/statistic"
 )
 
-const probe = "https://www.gstatic.com/generate_204"
+const tunnelMTU = 1280 // Also configured in TunnelService for mobile paths with lower MTU.
 
 func main() {
 	home, err := os.Getwd()
@@ -54,7 +52,7 @@ func main() {
 	}
 	defer conn.Close()
 	if sameUser(conn) {
-		run(conn, probe)
+		run(conn, "https://www.gstatic.com/generate_204", "https://cp.cloudflare.com/generate_204")
 	}
 }
 
@@ -112,14 +110,14 @@ func configuration(data []byte, fd int) (*config.Config, error) {
 	raw.Tun.Enable = true
 	raw.Tun.FileDescriptor = fd
 	raw.Tun.Stack = C.TunGvisor
-	raw.Tun.MTU = 1500
+	raw.Tun.MTU = tunnelMTU
 	raw.Tun.AutoRoute = false
 	raw.Tun.AutoDetectInterface = false
 	raw.Tun.DNSHijack = []string{"any:53", "tcp://any:53"}
 	return config.ParseRawConfig(raw)
 }
 
-func run(conn *net.UnixConn, probeURL string) error {
+func run(conn *net.UnixConn, probeURLs ...string) error {
 	conn.SetDeadline(time.Now().Add(12 * time.Second))
 	fd, err := receive(conn)
 	if err != nil {
@@ -133,6 +131,11 @@ func run(conn *net.UnixConn, probeURL string) error {
 	if _, err = io.ReadFull(conn, data); err != nil {
 		return err
 	}
+	var path networkPath
+	if err = binary.Read(conn, binary.BigEndian, &path); err != nil {
+		return err
+	}
+	activeNetwork.Store(path.Handle)
 	cfg, err := configuration(data, fd)
 	if err != nil {
 		fmt.Fprintln(conn, "CONFIG")
@@ -148,44 +151,5 @@ func run(conn *net.UnixConn, probeURL string) error {
 	if _, err = fmt.Fprintln(conn, "READY"); err != nil {
 		return err
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	// A closed parent releases the TUN even if Android kills the app.
-	go func() { io.Copy(io.Discard, conn); cancel() }()
-	tick := time.NewTicker(time.Second)
-	defer tick.Stop()
-	check := time.NewTimer(0)
-	defer check.Stop()
-	result := make(chan string, 1)
-	for {
-		select {
-		case <-ctx.Done():
-			return nil
-		case <-check.C:
-			go func() {
-				req, stop := context.WithTimeout(ctx, 10*time.Second)
-				defer stop()
-				ms, e := cfg.Proxies["EXIT"].URLTest(req, probeURL, nil)
-				if e != nil {
-					result <- "FAIL"
-				} else {
-					result <- fmt.Sprintf("OK %d", ms)
-				}
-			}()
-		case status := <-result:
-			if _, err = fmt.Fprintln(conn, status); err != nil {
-				return err
-			}
-			if status == "FAIL" {
-				check.Reset(20 * time.Second)
-			} else {
-				check.Reset(2 * time.Minute)
-			}
-		case <-tick.C:
-			up, down := statistic.DefaultManager.Total()
-			if _, err = fmt.Fprintln(conn, "STATS", up, down); err != nil {
-				return err
-			}
-		}
-	}
+	return monitor(conn, cfg, data, path, probeURLs)
 }

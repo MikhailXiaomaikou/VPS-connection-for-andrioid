@@ -10,6 +10,24 @@ out=$root/build
 src=$root/app/src/main
 tags=cmfa,with_gvisor,no_naive,no_tailscale,no_zerotier,no_easytier,with_low_memory
 mkdir -p "$out"
+work=$(mktemp -d "$out/job.XXXXXX")
+trap 'rm -rf "$work"' EXIT
+# In sing-tun v0.4.30 the NIC can receive its first packet before the handlers
+# are registered. Patch a build-local copy, keeping the verified Go cache intact.
+(
+    cd core
+    module=github.com/metacubex/sing-tun
+    go mod download "$module"
+    dir=$(go list -mod=readonly -m -f '{{.Dir}}' "$module")
+    [[ "$dir" == */sing-tun@v0.4.30 ]] || { echo "Review the sing-tun patch for this version"; exit 1; }
+    cp -R "$dir" "$work/sing-tun"
+    chmod -R u+w "$work/sing-tun"
+    patch -s -F0 -d "$work/sing-tun" -p0 < sing-tun-startup.patch
+    cp go.mod "$work/core.mod"
+    cp go.sum "$work/core.sum"
+    go mod edit -modfile="$work/core.mod" -replace="$module=$work/sing-tun"
+)
+opts=(-buildvcs=false -mod=readonly -modfile="$work/core.mod" -tags "$tags")
 yaml="$out/snakeyaml-2.3.jar"
 if [[ ! -f "$yaml" ]]; then
     curl -fsSL https://repo.maven.apache.org/maven2/org/yaml/snakeyaml/2.3/snakeyaml-2.3.jar -o "$yaml.part"
@@ -22,25 +40,23 @@ if [[ ${1:-} == test ]]; then
     "${compiler[@]}" -cp "$yaml" -d "$out/tests" "$src/java/dev/vpslink/"{Profiles,ImportText,UpdateFeed}.java tests/{Profiles,ImportText,UpdateFeed}Test.java
     java -cp "$out/tests:$yaml" dev.vpslink.ProfilesTest
     java -cp "$out/tests:$yaml" dev.vpslink.UpdateFeedTest
-    (cd core && go test -buildvcs=false -mod=readonly -tags "$tags" -count=1 -v .)
-    (cd core && go build -buildvcs=false -mod=readonly -tags "$tags" -o "$out/host-link" .)
+    (cd core && go test "${opts[@]}" -race="${VPSLINK_RACE:-false}" -count=1 -v .)
+    (cd core && go build "${opts[@]}" -o "$out/host-link" .)
     java -cp "$out/tests:$yaml" dev.vpslink.ImportTextTest "$out/host-link"
     exit
 fi
 abi=${1:-arm64-v8a}
 case "$abi" in
-    arm64-v8a) export GOARCH=arm64 CGO_ENABLED=0; link='-s -w' ;;
-    x86_64)
-        export GOARCH=amd64 CGO_ENABLED=1
-        export CC=${ANDROID_NDK_HOME:?Set Android NDK path}/toolchains/llvm/prebuilt/linux-x86_64/bin/x86_64-linux-android28-clang
-        link='-s -w -extldflags=-Wl,-z,max-page-size=16384' ;;
+    arm64-v8a) export GOARCH=arm64; arch=aarch64 ;;
+    x86_64) export GOARCH=amd64; arch=x86_64 ;;
     *) echo "Usage: ./build.sh [test|arm64-v8a|x86_64]" >&2; exit 2 ;;
 esac
+export CGO_ENABLED=1
+export CC=${ANDROID_NDK_HOME:?Set Android NDK path}/toolchains/llvm/prebuilt/linux-x86_64/bin/${arch}-linux-android28-clang
+link='-s -w -extldflags=-Wl,-z,max-page-size=16384'
 [[ -r "$android" && -x "$bt/aapt2" ]] || { echo "Set ANDROID_HOME for SDK 35 and build-tools 35.0.0"; exit 1; }
-work=$(mktemp -d "$out/job.XXXXXX")
-trap 'rm -rf "$work"' EXIT
 mkdir -p "$work"/{gen,classes,dex} "$work/lib/$abi"
-(cd core && GOOS=android go build -buildvcs=false -mod=readonly -trimpath -tags "$tags" -ldflags="$link" -o "$work/lib/$abi/liblink.so" .)
+(cd core && GOOS=android go build "${opts[@]}" -trimpath -ldflags="$link" -o "$work/lib/$abi/liblink.so" .)
 "$bt/aapt2" compile --dir "$src/res" -o "$work/resources.zip"
 "$bt/aapt2" link --manifest "$src/AndroidManifest.xml" -I "$android" --java "$work/gen" \
     -A "$src/assets" -o "$work/base.apk" "$work/resources.zip"
@@ -51,6 +67,12 @@ java -cp "$bt/lib/d8.jar" com.android.tools.r8.D8 --min-api 28 --release --lib "
     --output "$work/dex" "$work/app.jar" "$yaml"
 (cd "$work" && zip -q base.apk "lib/$abi/liblink.so" && cd dex && zip -q ../base.apk classes*.dex)
 "$bt/zipalign" -f -P 16 4 "$work/base.apk" "$work/aligned.apk"
+if [[ ${VPSLINK_UNSIGNED:-0} == 1 ]]; then
+    # CI builds both architectures before exposing the signing secret.
+    mkdir -p "$out/unsigned"
+    mv "$work/aligned.apk" "$out/unsigned/VPSLink-$abi.apk"
+    exit
+fi
 apk="$out/VPSLink-$abi.apk"
 # A developer's local test key must never silently replace a missing release key.
 if [[ -n ${VPSLINK_KEYSTORE:-} ]]; then

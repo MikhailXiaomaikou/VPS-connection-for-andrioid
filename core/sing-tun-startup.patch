@@ -1,0 +1,26 @@
+--- stack_gvisor.go
++++ stack_gvisor.go
+@@ -91 +91 @@
+-	ipStack, err := NewGVisorStackWithOptions(linkEndpoint, nicOptions)
++	ipStack, err := newStackWithHandlers(linkEndpoint, nicOptions, t.installHandlers)
+@@ -94,0 +95,6 @@
++	t.stack = ipStack
++	t.endpoint = linkEndpoint
++	return nil
++}
++
++func (t *GVisor) installHandlers(ipStack *stack.Stack) {
+@@ -100,3 +105,0 @@
+-	t.stack = ipStack
+-	t.endpoint = linkEndpoint
+-	return nil
+@@ -137,0 +141,4 @@
++	return newStackWithHandlers(ep, opts, nil)
++}
++
++func newStackWithHandlers(ep stack.LinkEndpoint, opts stack.NICOptions, install func(*stack.Stack)) (*stack.Stack, error) {
+@@ -149,0 +157,4 @@
++	// Creating the NIC starts readers that immediately use these handlers.
++	if install != nil {
++		install(ipStack)
++	}

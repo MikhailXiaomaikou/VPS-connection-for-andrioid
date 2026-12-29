@@ -5,6 +5,7 @@ import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.content.Intent;
+import android.net.ConnectivityManager;
 import android.net.LocalSocket;
 import android.net.LocalSocketAddress;
 import android.net.VpnService;
@@ -23,6 +24,7 @@ import java.nio.charset.StandardCharsets;
 public final class TunnelService extends VpnService {
     static final String STOP = "dev.vpslink.STOP";
     static final int OFF = 0, STARTING = 1, CHECKING = 2, ONLINE = 3, UNVERIFIED = 4;
+    static final int WAITING = 5, RECONNECTING = 6;
     static volatile int state;
     static volatile long since, up, down;
     static volatile String message = "";
@@ -40,6 +42,7 @@ public final class TunnelService extends VpnService {
             state = STARTING;
             startForeground(1, notification("正在建立 VPN"));
             current = new Session(intent.getIntExtra("index", 0));
+            current.uplink.start(getSystemService(ConnectivityManager.class), main);
             current.start();
         }
         return START_NOT_STICKY;
@@ -78,23 +81,48 @@ public final class TunnelService extends VpnService {
         final int index;
         volatile Process child;
         volatile boolean cancelled;
+        final Uplink uplink = new Uplink(this::networkChanged);
+        boolean ready;
 
         Session(int index) { this.index = index; }
 
         void cancel() {
+            uplink.close();
             cancelled = true;
             interrupt();
             if (child != null) child.destroyForcibly();
         }
 
+        // All status and Android network changes are serialized on the main thread.
         private void update(int value, String text) {
-            main.post(() -> {
-                if (current != this) return;
-                if (value == CHECKING) since = SystemClock.elapsedRealtime();
-                if (state != value) getSystemService(NotificationManager.class).notify(1, notification(text));
-                message = text;
-                state = value;
-            });
+            if (state != value || !message.equals(text))
+                getSystemService(NotificationManager.class).notify(1, notification(text));
+            message = text;
+            state = value;
+        }
+
+        private void networkChanged() {
+            if (current != this || !ready) return;
+            Uplink.Path path = uplink.path;
+            try { setUnderlyingNetworks(path.underlying()); }
+            catch (RuntimeException ignored) { /* VPN may have just been revoked. */ }
+            if (path.offline) update(WAITING, "网络已断开，恢复后将自动重连");
+            else update(RECONNECTING, path.name + "  ·  正在重新连接节点");
+        }
+
+        private void started(Uplink.Path initial) {
+            if (current != this) return;
+            ready = true;
+            since = SystemClock.elapsedRealtime();
+            if (initial != uplink.path || initial.offline) networkChanged();
+            else update(CHECKING, initial.name + "  ·  正在验证节点");
+        }
+
+        private void probe(long generation, int delay) {
+            Uplink.Path path = uplink.path;
+            if (current != this || !ready || path.offline || path.generation != generation) return;
+            if (delay > 0) update(ONLINE, path.name + "  ·  节点检测通过  ·  " + delay + " ms");
+            else update(UNVERIFIED, path.name + "  ·  两个检测站点均未连通，正在重试");
         }
 
         @Override public void run() {
@@ -121,26 +149,36 @@ public final class TunnelService extends VpnService {
                         throw new IOException();
                     socket.setSoTimeout(15000);
                     error = "无法建立 VPN，请检查系统授权或关闭其他 VPN。";
-                    VpnService.Builder builder = new VpnService.Builder().setSession("云渡").setMtu(1500)
+                    Uplink.Path initial = uplink.path;
+                    VpnService.Builder builder = new VpnService.Builder().setSession("云渡").setMtu(1280)
+                            .setUnderlyingNetworks(initial.underlying())
                             .addAddress("198.18.0.1", 30).addRoute("0.0.0.0", 0)
                             .addDnsServer("198.18.0.2")
                             .addDisallowedApplication(getPackageName());
                     if (cancelled) return;
+                    DataOutputStream output = new DataOutputStream(socket.getOutputStream());
                     try (ParcelFileDescriptor tun = builder.establish()) {
                         if (tun == null) throw new IOException();
-                        DataOutputStream output = new DataOutputStream(socket.getOutputStream());
                         socket.setFileDescriptorsForSend(new FileDescriptor[]{tun.getFileDescriptor()});
                         output.writeByte('T');
                         socket.setFileDescriptorsForSend(null);
                         byte[] data = node.json().getBytes(StandardCharsets.UTF_8);
                         output.writeInt(data.length);
                         output.write(data);
-                        output.flush();
+                        initial.write(output);
                     }
                     error = "隧道已停止，请重新连接。";
                     BufferedReader in = new BufferedReader(new InputStreamReader(socket.getInputStream(), StandardCharsets.UTF_8));
                     String line;
+                    Uplink.Path sentPath = initial;
                     while (!cancelled && (line = in.readLine()) != null) {
+                        // The core sends a heartbeat every second even when offline. This
+                        // lets one worker own all writes and coalesce quick handovers.
+                        Uplink.Path latest = uplink.path;
+                        if (sentPath != latest) {
+                            latest.write(output);
+                            sentPath = latest;
+                        }
                         if (line.equals("CONFIG")) {
                             error = "节点参数不完整或不受支持，请切换节点。";
                             break;
@@ -148,11 +186,12 @@ public final class TunnelService extends VpnService {
                             error = "内核无法接管 VPN，请重新连接。";
                             break;
                         } else if (line.equals("READY")) {
-                            update(CHECKING, "VPN 已启动，正在验证节点");
-                        } else if (line.startsWith("OK ")) {
-                            update(ONLINE, "节点检测通过  ·  " + line.substring(3) + " ms");
-                        } else if (line.equals("FAIL")) {
-                            update(UNVERIFIED, "VPN 已启动，联网检测失败，正在重试");
+                            main.post(() -> started(initial));
+                        } else if (line.startsWith("PROBE ")) {
+                            String[] fields = line.split(" ");
+                            long generation = Long.parseLong(fields[1]);
+                            int delay = Integer.parseInt(fields[2]);
+                            main.post(() -> probe(generation, delay));
                         } else if (line.startsWith("STATS ")) {
                             String[] fields = line.split(" ");
                             long sent = Long.parseLong(fields[1]), received = Long.parseLong(fields[2]);

@@ -89,7 +89,7 @@ func serveRequest(listener net.Listener, host, method string) error {
 // make a real TCP request to that IP. The proxy must see the original name.
 func checkTunnel(t *testing.T, device *os.File) {
 	t.Helper()
-	link, err := fdbased.New(&fdbased.Options{FDs: []int{int(device.Fd())}, MTU: 1500})
+	link, err := fdbased.New(&fdbased.Options{FDs: []int{int(device.Fd())}, MTU: tunnelMTU})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -173,13 +173,22 @@ func TestTunnel(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer proxy.Close()
-	requests := make(chan error, 1)
+	requests := make(chan error, 2)
 	go func() {
-		if err := serveRequest(proxy, "example.org", "HEAD"); err != nil {
-			requests <- err
-			return
+		for range 2 {
+			// The primary probe fails. Only the fallback and the data request succeed.
+			bad, err := proxy.Accept()
+			if err != nil {
+				requests <- err
+				return
+			}
+			bad.Close()
+			if err := serveRequest(proxy, "example.org", "HEAD"); err != nil {
+				requests <- err
+				return
+			}
+			requests <- serveRequest(proxy, "vpslink.test", "GET")
 		}
-		requests <- serveRequest(proxy, "vpslink.test", "GET")
 	}()
 
 	device, fd := socketPair(t, syscall.SOCK_DGRAM)
@@ -191,7 +200,7 @@ func TestTunnel(t *testing.T) {
 	done := make(chan error, 1)
 	go func() {
 		defer child.Close()
-		done <- run(child, "http://example.org/")
+		done <- run(child, "http://unavailable.test/", "http://example.org/")
 	}()
 
 	if _, _, err := control.WriteMsgUnix([]byte{'T'}, syscall.UnixRights(int(fd.Fd())), nil); err != nil {
@@ -206,25 +215,46 @@ func TestTunnel(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	send := func(generation, network int64) {
+		t.Helper()
+		if err := binary.Write(control, binary.BigEndian, networkPath{generation, network}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	send(1, 100)
 	lines := bufio.NewScanner(control)
 	if !lines.Scan() || lines.Text() != "READY" {
 		t.Fatalf("expected READY, got %q (%v)", lines.Text(), lines.Err())
 	}
-	for lines.Scan() && strings.HasPrefix(lines.Text(), "STATS ") {
-	}
-	var ms int
-	if _, err := fmt.Sscanf(lines.Text(), "OK %d", &ms); err != nil || ms < 1 {
-		t.Fatalf("probe failed: %q (%v)", lines.Text(), lines.Err())
-	}
-	checkTunnel(t, device)
-	select {
-	case err := <-requests:
-		if err != nil {
-			t.Fatal(err)
+	checkPath := func(generation, network int64) {
+		t.Helper()
+		for lines.Scan() && strings.HasPrefix(lines.Text(), "STATS ") {
 		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("request did not reach the proxy")
+		var gen, ms int64
+		if _, err := fmt.Sscanf(lines.Text(), "PROBE %d %d", &gen, &ms); err != nil || gen != generation || ms < 1 || activeNetwork.Load() != network {
+			t.Fatalf("probe failed: %q (%v)", lines.Text(), lines.Err())
+		}
+		checkTunnel(t, device)
+		select {
+		case err := <-requests:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("request did not reach the proxy")
+		}
 	}
+	checkPath(1, 100)
+	// Lose Wi-Fi, ignore an outdated event, then use mobile data without replacing the TUN.
+	send(2, offline)
+	for activeNetwork.Load() != offline {
+		if !lines.Scan() || !strings.HasPrefix(lines.Text(), "STATS ") {
+			t.Fatalf("expected idle TUN, got %q", lines.Text())
+		}
+	}
+	send(1, 100)
+	send(3, 200)
+	checkPath(3, 200)
 	var up, down int64
 	for lines.Scan() {
 		if _, err := fmt.Sscanf(lines.Text(), "STATS %d %d", &up, &down); err != nil {

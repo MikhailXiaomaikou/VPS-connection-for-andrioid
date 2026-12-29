@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Validate already-built APKs. Only --tag creates a local release tag. Never pushes."""
+"""Choose CI versions or verify signed APKs. Only --tag creates a local tag. Never pushes."""
 import argparse
 import hashlib
 import os
@@ -81,17 +81,50 @@ def tag_build(tag, files, feed):
     print(f'已创建本地标签 {tag}，尚未推送。')
 
 
+def next_version(code, name, previous, run_number):
+    """Keep both APK versionCode and GitHub tags increasing across runs and retries."""
+    require(run_number > 0, 'GitHub run_number 必须为正数。')
+    previous_code, previous_name, _ = previous.splitlines()[0].split()
+    require(re.fullmatch(r'[0-9]{1,6}(\.[0-9]{1,6}){1,2}', previous_name), '上一个版本名称无效。')
+    base = [int(n) for n in name.split('.')]
+    last = [int(n) for n in previous_name.split('.')]
+    require(base[:2] >= last[:2], '不能降低主版本号或次版本号。')
+    # A new run always has a fresh tag even if its predecessor published a
+    # Release but was unable to update the feed due to a simultaneous push.
+    patch = max(run_number, base[2] if len(base) == 3 else 0)
+    if base[:2] == last[:2]:
+        patch = max(patch, (last[2] if len(last) == 3 else 0) + 1)
+    new_code = max(int(previous_code) + 1, int(code) + run_number)
+    require(patch < 1000000 and new_code < 1000000000, '版本号超出手机清单的范围。')
+    return str(new_code), f'{base[0]}.{base[1]}.{patch}'
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--tag', action='store_true', help='create a local tag after committing updates.txt')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--tag', action='store_true', help='create a local tag after committing updates.txt')
+    mode.add_argument('--next', type=int, metavar='RUN_NUMBER', help='set version in CI checkout before build')
+    mode.add_argument('--release', action='store_true', help='generate feed URLs for GitHub Release assets')
     args = parser.parse_args()
-    manifest = ET.parse(ROOT / 'app/src/main/AndroidManifest.xml').getroot()
+    path = ROOT / 'app/src/main/AndroidManifest.xml'
+    manifest = ET.parse(path).getroot()
     name = manifest.attrib[ANDROID + 'versionName']
     code = manifest.attrib[ANDROID + 'versionCode']
     require(re.fullmatch(r'[0-9]{1,6}(\.[0-9]{1,6}){1,2}', name), '版本名格式不正确。')
     require(re.fullmatch(r'[1-9][0-9]{0,8}', code), '版本号格式不正确。')
+    if args.next is not None:
+        new_code, new_name = next_version(code, name, (ROOT / 'updates.txt').read_text(), args.next)
+        text = path.read_text(encoding='utf-8')
+        for attribute, old, new in [('versionCode', code, new_code), ('versionName', name, new_name)]:
+            key = f'android:{attribute}="{old}"'
+            require(text.count(key) == 1, f'无法更新 {attribute}')
+            text = text.replace(key, f'android:{attribute}="{new}"')
+        path.write_text(text, encoding='utf-8')
+        print(f'v{new_name} ({new_code})')
+        return
     tag = f'v{name}'
-    feed = f'{code} {name} tag\n'
+    source = 'release' if args.release else 'tag'
+    feed = f'{code} {name} {source}\n'
     notes = [f'云渡 {name} 适用于 Android 9 及以上版本。', '']
     files = []
     for abi in ABIS:
@@ -99,16 +132,21 @@ def main():
         sha = verify(apk, code, name, abi)
         feed += f'{abi} {apk.stat().st_size} {sha}\n'
         description = '安卓手机 · ARM64' if abi == 'arm64-v8a' else '模拟器 · x86_64'
-        url = f'https://raw.githubusercontent.com/{REPO}/refs/tags/{tag}/dist/{apk.name}'
+        if args.release:
+            url = f'https://github.com/{REPO}/releases/download/{tag}/{apk.name}'
+        else:
+            url = f'https://raw.githubusercontent.com/{REPO}/refs/tags/{tag}/dist/{apk.name}'
         notes += [f'- [下载{description}]({url})', f'  SHA-256 `{sha}`']
         files.append(apk)
     previous = ROOT / 'updates.txt'
     if previous.exists() and previous.read_text() != feed:
         require(int(previous.read_text().split()[0]) < int(code), '请先增加 versionCode。')
-    notes += ['', '首次从旧版本升级请下载对应的 APK 直接覆盖安装，之后可在首页「版本更新」检查新版。',
-              '本包沿用初版的本地测试签名。请勿公开订阅链接或节点。', '',
+    sources_url = (f'https://github.com/{REPO}/releases/download/{tag}/SOURCES.md' if args.release
+                   else f'https://github.com/{REPO}/blob/{tag}/dist/SOURCES.md')
+    notes += ['', '已有 1.2 及以上版本时，点「版本更新」即可检查更新。旧版用户请直接覆盖安装。',
+              '本包沿用初版的签名。请勿公开订阅链接或节点。', '',
               f'[项目源码](https://github.com/{REPO}/tree/{tag}) · '
-              f'[依赖源码](https://github.com/{REPO}/blob/{tag}/dist/SOURCES.md)']
+              f'[依赖源码]({sources_url})']
     (OUT / 'updates.txt').write_text(feed, encoding='ascii')
     (OUT / 'release-notes.md').write_text('\n'.join(notes) + '\n', encoding='utf-8')
     sources = OUT / 'SOURCES.md'

@@ -5,6 +5,9 @@
 *.pfx
 *.pem
 *.key
+VPSLINK_KEYSTORE_B64.txt
+VPSLink-Actions-Setup*.zip
+__pycache__/
 .env
 .env.*
 /dist/

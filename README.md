@@ -10,7 +10,7 @@
 
 在首页底部点「版本更新」可随时手动检查或关闭自动检查。应用退出后不会常驻后台检查，也不会静默安装。这个功能更新云渡本身，订阅仍需手动重新导入。
 
-手机只读取本仓库 `main` 上的 [updates.txt](updates.txt)。发布者更新这份清单后，手机才会看到新版。普通源码提交不会触发升级。清单中的版本号必须高于已安装版本。应用根据本机架构选择安装包，固定从本项目的版本标签或 GitHub Release 下载，校验大小、SHA-256、包名、版本、系统兼容性、内核架构及签名证书。校验不通过时停止安装。
+手机读取本仓库 `main` 上的 [updates.txt](updates.txt)。启用自动发布后，推送到 `main` 会触发构建。发布流程核对安装包并更新清单后，手机才能看到新版。应用根据本机架构选择安装包，固定从本项目的版本标签或 GitHub Release 下载，校验大小、SHA-256、包名、版本、系统兼容性、内核架构及签名证书。版本号没有增加或校验不通过时停止安装。
 
 检查时只访问 GitHub，不上传节点、订阅或剪贴板。GitHub 会看到网络出口地址。云渡自身在 VPN 隧道外，若直连 GitHub 失败，可通过浏览器打开上方发布页下载。自动检查失败时不会影响现有节点和 VPN。
 
@@ -23,6 +23,12 @@
 5. **已连接**表示最近一次经所选节点的 HTTPS 请求成功。**待验证**表示 VPN 已启用，但检测失败，应用会重试。可在浏览器中检查出口 IP 是否与 VPS 相符。点电源键断开后才可切换节点。
 
 切勿把含密码的 YAML、订阅链接、UUID 或私钥发布到仓库或聊天里。使用剪贴板后及时清除，文件导入后可删除原始副本。
+
+## Wi-Fi 和移动数据切换
+
+从 1.3 开始，切网时保留系统 VPN，关闭旧网络连接，重新绑定到当前网络，再经节点检测。没有可用网络时显示「等待网络」，恢复后显示「正在重连」。原来已打开的网页可能需要刷新。
+
+若持续「待验证」且网页打不开，先断开 VPN，用移动数据确认手机本身可以上网，再用同一节点直接连接。如果只有一个节点在移动数据下失败，可切换另一个节点对比。若网页能打开但仍显示「待验证」，请检查实际出口 IP，检测站点可能暂时不可用。
 
 ## 直接复制文字
 
@@ -37,11 +43,11 @@
 - Clash YAML 支持顶层 `proxies` 或 `payload` 列表、单个节点及其列表。每次最多 2 MiB、1000 项。可识别 SS、SSR、VMess、VLESS、Trojan、Hysteria、Hysteria2、TUIC、AnyTLS、Snell、WireGuard、SOCKS5、HTTP。具体参数由 Mihomo 校验。跳过不支持、需本地证书文件、链式代理或要求跳过 TLS 证书验证的节点。仅含 `proxy-providers` 引用的文件、规则组和脚本不受支持。混合配置可能只导入其中支持的节点。
 - 全局转发其他应用的 IPv4 流量。IPv6 被 Android VPN 阻止，UDP 取决于节点支持。不会照搬桌面端的分流策略、DNS、端口或控制器。云渡进程本身排除在 VPN 外以避免回环。关闭或意外退出后系统可能恢复直连，无断网保护。
 - 节点以 Android Keystore 密钥和 AES-GCM 加密保存在应用私有目录，禁用备份。选择「管理配置 → 删除本机配置」可清除节点和密钥。订阅仅在导入时通过 HTTPS 下载，不自动刷新。未集成统计或广告服务。
-- 仅导入信任的节点。运营方可能看到目的地址和未加密内容，普通 HTTP 或 SOCKS5 代理本身不提供隧道加密。节点域名通过阿里或 Cloudflare 的 HTTPS DNS 解析。使用 fake-IP，需远端解析时通过节点向 Cloudflare 或 Google 发送 DoH。启动时经节点向 `https://www.gstatic.com/generate_204` 发起 HEAD 检测，成功后每两分钟复测，失败后每 20 秒重试。该站点不可用时可能出现误判。
+- 仅导入信任的节点。运营方可能看到目的地址和未加密内容，普通 HTTP 或 SOCKS5 代理本身不提供隧道加密。节点域名通过阿里或 Cloudflare 的 HTTPS DNS 解析。使用 fake-IP，需远端解析时通过节点向 Cloudflare 或 Google 发送 DoH。启动或切网后经节点向 `https://www.gstatic.com/generate_204` 发起 HEAD 检测，失败时再试 `https://cp.cloudflare.com/generate_204`。成功后每两分钟复测，首次失败 5 秒后重试，后续每 20 秒重试。
 
 ## 构建和测试
 
-Linux x86_64 环境需要 JDK 21、Go 1.26、Android SDK Platform 35 和 Build Tools 35.0.0、Bash、curl、zip、sha256sum。设置 `ANDROID_HOME` 指向 SDK。也可单独指定 `ANDROID_JAR` 和 `BUILD_TOOLS`。首次构建需要访问 Maven Central 和 Go 模块源。
+Linux x86_64 环境需要 JDK 21、Go 1.26、Android SDK Platform 35、Build Tools 35.0.0、NDK r27c、Bash、patch、curl、zip、sha256sum 和 Python 3。设置 `ANDROID_HOME` 指向 SDK，`ANDROID_NDK_HOME` 指向 NDK（如 `$ANDROID_HOME/ndk/27.2.12479018`）。也可单独指定 `ANDROID_JAR` 和 `BUILD_TOOLS`。两个架构都需要 NDK，以便将出站连接绑定到 Android 网络。首次构建需要访问 Maven Central 和 Go 模块源。
 
 ```bash
 ./build.sh test
@@ -51,9 +57,9 @@ adb install -r build/VPSLink-arm64-v8a.apk
 
 构建脚本校验 SnakeYAML 下载及 Go 模块，编译独立的 Mihomo 进程，并执行 APK 签名、签名验证和对齐检查。默认使用本地的 `build/debug.keystore`，没有时会生成测试密钥。自行构建的包通常与已安装包签名不同，无法覆盖安装。卸载会清除配置，请先保留原始配置。需要自有签名时，可通过环境变量 `VPSLINK_KEYSTORE` 和 `VPSLINK_STOREPASS` 指定密钥库和口令，另可指定 `VPSLINK_ALIAS`、`VPSLINK_KEYPASS`。密钥和口令都不应提交到 Git。
 
-使用 x86_64 Android 模拟器时，额外设置 `ANDROID_NDK_HOME` 指向 Android NDK r27c，运行 `./build.sh x86_64`。该包仅适合相应架构。
+使用 x86_64 Android 模拟器时，运行 `./build.sh x86_64`。构建和测试时脚本在临时目录为 sing-tun v0.4.30 应用 [启动顺序修复](core/sing-tun-startup.patch)，防止首个数据包先于协议处理器到达。原 Go 模块缓存保持不变。
 
-Java 测试位于 `tests/`，会在 Linux 上编译内核，验证剪贴板文字样例、分享链接转换和配置往返。Linux 集成测试用本地 SOCKS5 服务和 Unix 数据报套接字模拟网络与 TUN 设备，无需真实节点、root 或外网。真机验收请分别测试导入、切换、后台运行、退出后恢复网络及真实节点的出口。
+Java 测试位于 `tests/`，会在 Linux 上编译内核，验证剪贴板文字样例、分享链接转换和配置往返。Linux 集成测试用本地 SOCKS5 服务和 Unix 数据报套接字模拟网络与 TUN 设备，覆盖检测站点故障、断网、恢复及切网后的 DNS 和双向数据。可运行 `VPSLINK_RACE=true ./build.sh test` 检查并发问题。真机验收请分别测试导入、Wi-Fi 与移动数据双向切换、后台运行、退出后恢复网络及真实节点的出口。
 
 更新测试涵盖检查频率、版本格式、架构、重定向域名、下载完整性和取消。运行上面的测试及 ARM64 构建后，另可安装 Maven 3.9、unzip，执行 `tests/android/run.sh`，在 Robolectric 的 Android 11 环境测试界面、更新提示、授权流程和包校验。测试使用临时密钥与模拟系统信息，不访问真实节点。
 
@@ -61,7 +67,16 @@ Java 测试位于 `tests/`，会在 Linux 上编译内核，验证剪贴板文�
 
 本项目的公开测试包沿用初版签名。发布者应将原签名密钥单独加密备份。丢失原密钥将无法给已安装的用户提供同签名更新。`release.py` 固定校验原证书指纹，遇到不同签名会停止。私钥不会被放入源码、APK 或发布标签。
 
-1. 在 `app/src/main/AndroidManifest.xml` 中同时递增 `versionCode` 和 `versionName`，准备好双架构构建环境、原签名密钥和 Python 3。先提交并复查源码。
+### GitHub Actions 自动发布
+
+1. 仓库所有者在 [Actions secrets](https://github.com/MikhailXiaomaikou/VPS-connection-for-andrioid/settings/secrets/actions/new) 添加 `VPSLINK_KEYSTORE_B64`，值为原签名密钥库的单行 Base64。Base64 可还原私钥，切勿提交到仓库或作为普通变量保存。已持有原密钥库且登录 GitHub CLI 的发布者也可在仓库根目录执行 `base64 < build/debug.keystore | tr -d '\n' | gh secret set VPSLINK_KEYSTORE_B64`。如果另行更改了密钥库口令，请同步设置 `VPSLINK_STOREPASS`。
+2. 在 [Android APK](https://github.com/MikhailXiaomaikou/VPS-connection-for-andrioid/actions/workflows/android.yml) 选择 **Run workflow → main**，或推送代码到 `main`。工作流需要写入 Release 和主分支的权限。请仅让受信任的维护者修改主分支和发布脚本。未设置密钥时只测试和编译，手机仍使用上次成功发布的版本。
+
+每次推送会自动计算更高的版本号、运行测试、构建并签名两个架构的 APK。发布前核对原证书，发布后从 GitHub 下载并复核安装包，再向主分支提交 `updates.txt`。仅变更清单的提交不会重复触发构建。连续推送时以最新主分支为准，过期任务不更新清单。自动版本号仅写入构建时的清单文件，发布版本以 `updates.txt` 为准。修改应用主次版本时请保留递增顺序。
+
+### 手动发布
+
+1. 若已启用自动发布，请在手动发布的推送中使用 `[skip ci]`。在 `app/src/main/AndroidManifest.xml` 中同时将 `versionCode` 和 `versionName` 提高到超过上次发布的值，准备好双架构构建环境、原签名密钥和 Python 3。先提交并复查源码。
 2. 在仓库根目录执行下面的构建和检查。检查通过后，将生成的 `build/updates.txt` 复制到仓库根目录，复查后提交。请勿在这一步重新构建 APK，重新构建会改变文件摘要。
 
 ```bash
@@ -72,7 +87,7 @@ Java 测试位于 `tests/`，会在 Linux 上编译内核，验证剪贴板文�
 java -cp build/tests dev.vpslink.UpdateFeedTest build/updates.txt build
 cp build/updates.txt updates.txt
 git add updates.txt
-git commit -m "Update the Android release feed" -- updates.txt
+git commit -m "Update the Android release feed [skip ci]" -- updates.txt
 ```
 
 3. 工作区干净后执行 `./release.py --tag`。它只创建本地标签，标签内的 `dist/` 附带两份 APK 和依赖源码索引，主分支保留源码和版本清单。用以下命令将主分支和标签一起推送，发布后核对手机实际访问的两个下载地址。需要 GitHub CLI 写权限。推送前请确认目标仓库、分支和发布说明。

@@ -37,6 +37,8 @@ final class Orbit extends View {
             Path mask = new Path();
             mask.addRoundRect(new RectF(0,0,w,h), 28*dp,28*dp,Path.Direction.CW);
             ink.setStyle(Paint.Style.FILL);
+            // The contour stroke leaves a translucent Paint behind on every draw.
+            ink.setAlpha(255);
             ink.setShader(new LinearGradient(0,0,w,h,0xff125751,0xff062d30, Shader.TileMode.CLAMP));
             c.drawPath(mask,ink);
             ink.setShader(null);
