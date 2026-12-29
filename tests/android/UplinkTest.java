@@ -2,6 +2,7 @@ package dev.vpslink;
 
 import android.net.Network;
 import android.net.NetworkCapabilities;
+import android.net.NetworkRequest;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
@@ -25,6 +26,25 @@ public final class UplinkTest {
     private final Uplink tracker = new Uplink(changes::incrementAndGet);
     private final Network wifi = ShadowNetwork.newInstance(100);
     private final Network cell = ShadowNetwork.newInstance(101);
+
+    @Test public void physicalRequestCannotFollowItsOwnVpnOrAnImsNetwork() {
+        NetworkRequest request = Uplink.physicalInternet();
+        NetworkCapabilities caps = ShadowNetworkCapabilities.newInstance();
+        shadowOf(caps).addTransportType(TRANSPORT_CELLULAR);
+        shadowOf(caps).addCapability(NET_CAPABILITY_NOT_RESTRICTED);
+        shadowOf(caps).addCapability(NET_CAPABILITY_TRUSTED);
+        shadowOf(caps).addCapability(NET_CAPABILITY_NOT_VPN);
+        assertFalse(request.canBeSatisfiedBy(caps));
+        shadowOf(caps).addCapability(NET_CAPABILITY_INTERNET);
+        assertTrue(request.canBeSatisfiedBy(caps));
+        shadowOf(caps).removeTransportType(TRANSPORT_CELLULAR);
+        shadowOf(caps).addTransportType(TRANSPORT_WIFI);
+        assertTrue(request.canBeSatisfiedBy(caps));
+        // A VPN can also advertise its underlying Wi-Fi transport.
+        shadowOf(caps).addTransportType(TRANSPORT_VPN);
+        shadowOf(caps).removeCapability(NET_CAPABILITY_NOT_VPN);
+        assertFalse(request.canBeSatisfiedBy(caps));
+    }
 
     private void available(Network network, int transport) {
         tracker.onAvailable(network);

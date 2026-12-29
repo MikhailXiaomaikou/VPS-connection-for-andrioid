@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -22,6 +23,7 @@ import (
 	"github.com/metacubex/mihomo/hub/executor"
 	"github.com/metacubex/mihomo/log"
 	"github.com/metacubex/sing-quic/hysteria2"
+	"github.com/metacubex/sing/common"
 	M "github.com/metacubex/sing/common/metadata"
 	N "github.com/metacubex/sing/common/network"
 	qtls "github.com/metacubex/tls"
@@ -31,7 +33,8 @@ import (
 // The only destinations served by this test are in-process HTTP fixtures.
 type delayedPacketConn struct {
 	net.PacketConn
-	first chan int
+	first    chan int
+	dropData atomic.Bool
 }
 
 func (c *delayedPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
@@ -39,6 +42,9 @@ func (c *delayedPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 		n, addr, err := c.PacketConn.ReadFrom(p)
 		// Simulate a path with MTU 1280 (IPv4 + UDP headers take 28).
 		if err == nil && n > 1252 {
+			continue
+		}
+		if err == nil && n >= 900 && c.dropData.CompareAndSwap(true, false) {
 			continue
 		}
 		if err == nil && c.first != nil {
@@ -59,6 +65,12 @@ func (f mobileFixture) NewConnection(ctx context.Context, conn net.Conn, metadat
 	conn.SetDeadline(time.Now().Add(8 * time.Second))
 	method := http.MethodGet
 	switch metadata.Destination.String() {
+	case "loss.test:80":
+		if _, err := io.CopyN(io.Discard, conn, 32<<10); err != nil {
+			return err
+		}
+		_, err := conn.Write([]byte{1})
+		return err
 	case "stall.test:443":
 		// Accept a ClientHello but send nothing. The other site should
 		// succeed without waiting for this request's ten-second timeout.
@@ -128,7 +140,8 @@ func testHysteria2Tunnel(t *testing.T) {
 	}
 	service.UpdateUsers([]int{1}, []string{"local-test"})
 	first := make(chan int, 1)
-	if err = service.Start(&delayedPacketConn{PacketConn: udp, first: first}); err != nil {
+	path := &delayedPacketConn{PacketConn: udp, first: first}
+	if err = service.Start(path); err != nil {
 		t.Fatal(err)
 	}
 	defer service.Close()
@@ -202,6 +215,33 @@ func testHysteria2Tunnel(t *testing.T) {
 		t.Fatal("still waiting for the first site after the second passed")
 	}
 	checkTunnelWithin(t, device, 4*time.Second)
+
+	// Hysteria2 switches congestion controllers after authentication. Lose
+	// one data packet on the shared session, then confirm delivery and stats.
+	stream, err := proxy.DialContext(t.Context(), &C.Metadata{Host: "loss.test", DstPort: 80})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Close()
+	observer, ok := common.Cast[quicObserver](stream)
+	if !ok {
+		t.Fatal("missing QUIC observer")
+	}
+	var sample quicSample
+	finish := observeQUIC(observer, &sample)
+	path.dropData.Store(true)
+	stream.SetDeadline(time.Now().Add(6 * time.Second))
+	if _, err := stream.Write(make([]byte, 32<<10)); err != nil {
+		t.Fatal(err)
+	}
+	var ack [1]byte
+	if _, err := io.ReadFull(stream, ack[:]); err != nil || ack[0] != 1 {
+		t.Fatalf("missing delivery confirmation: %v", err)
+	}
+	finish()
+	if path.dropData.Load() || sample.lost == 0 || sample.lost > sample.sent {
+		t.Fatalf("QUIC data loss not accounted for: %+v", sample)
+	}
 
 	// Keep the same TUN after losing Wi-Fi. The next HTTP request must
 	// establish a fresh QUIC connection on the replacement path.

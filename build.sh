@@ -28,6 +28,7 @@ trap 'rm -rf "$work"' EXIT
         go mod edit -modfile="$work/core.mod" -replace="$module=$work/$1"
     }
     patch_dependency sing-tun v0.4.30 sing-tun-startup.patch
+    patch_dependency quic-go v0.61.1-0.20260727080200-2548683b76f4 quic-go-loss-stats.patch
     patch_dependency sing-quic v0.0.0-20260904234848-1c242664697a sing-quic-stats.patch
     patch_dependency mihomo v1.19.36 mihomo-hysteria2-timeouts.patch
 )

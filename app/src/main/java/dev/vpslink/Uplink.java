@@ -3,6 +3,8 @@ package dev.vpslink;
 import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.NetworkCapabilities;
+import android.net.NetworkRequest;
+import android.os.Build;
 import android.os.Handler;
 
 import java.io.DataOutputStream;
@@ -11,8 +13,8 @@ import java.util.Objects;
 
 import static android.net.NetworkCapabilities.*;
 
-/** Only observe the service UID's default route. A dormant cellular network
- * must never override working Wi-Fi merely because it is also available. */
+/** Track one system-selected physical uplink. Do not pick whichever
+ * network happened to send its capabilities most recently. */
 final class Uplink extends ConnectivityManager.NetworkCallback {
     static final class Path {
         final long generation;
@@ -52,9 +54,23 @@ final class Uplink extends ConnectivityManager.NetworkCallback {
         this.onChange = onChange;
     }
 
+    static NetworkRequest physicalInternet() {
+        return new NetworkRequest.Builder()
+                .addCapability(NET_CAPABILITY_INTERNET)
+                .addCapability(NET_CAPABILITY_NOT_VPN)
+                .build();
+    }
+
     void start(ConnectivityManager cm, Handler handler) {
         try {
-            cm.registerDefaultNetworkCallback(this, handler);
+            // Some systems deliver the VPN itself to the default callback
+            // even for its excluded UID. It then never sees physical handovers.
+            // Match a single best network without bringing up a second radio.
+            if (Build.VERSION.SDK_INT >= 31) {
+                cm.registerBestMatchingNetworkCallback(physicalInternet(), this, handler);
+            } else {
+                cm.registerDefaultNetworkCallback(this, handler);
+            }
             manager = cm;
             Network current = cm.getActiveNetwork();
             if (current != null) {

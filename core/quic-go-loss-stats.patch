@@ -1,0 +1,12 @@
+--- internal/ackhandler/sent_packet_handler.go
++++ internal/ackhandler/sent_packet_handler.go
+@@ -900 +900,8 @@
+-					cc.OnCongestionEvent(pn, p.Length, priorInFlight)
++					// The built-in cubic sender maintains these counters itself.
++					// External controllers (including Hysteria2 BBR) cannot.
++					switch cc.(type) {
++					case *ccAdapter, *ccAdapterEx:
++						h.connStats.PacketsLost.Add(1)
++						h.connStats.BytesLost.Add(uint64(p.Length))
++					}
++					cc.OnCongestionEvent(pn, p.Length, priorInFlight)
