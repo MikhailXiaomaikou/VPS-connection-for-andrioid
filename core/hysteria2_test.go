@@ -324,6 +324,28 @@ func TestSilentHysteriaSetup(t *testing.T) {
 // A QUIC server which completes TLS, but never answers HTTP/3. Silence at
 // this later stage must not be reported as a missing QUIC reply.
 func TestHysteriaAuthStall(t *testing.T) {
+	testIncompleteSession(t, false)
+}
+
+// The first socket receives just the beginning of a genuine server flight.
+// The first received bytes must not suppress the second socket attempt.
+func TestHysteriaPartialHandshake(t *testing.T) {
+	testIncompleteSession(t, true)
+}
+
+type partialServerFlight struct {
+	net.PacketConn
+	first atomic.Bool
+}
+
+func (c *partialServerFlight) WriteTo(data []byte, to net.Addr) (int, error) {
+	if c.first.CompareAndSwap(false, true) {
+		return c.PacketConn.WriteTo(data, to)
+	}
+	return len(data), nil
+}
+
+func testIncompleteSession(t *testing.T, partial bool) {
 	origin := httptest.NewTLSServer(nil)
 	defer origin.Close()
 	if err := ca.AddCertificate(string(origin.Certificate().Raw)); err != nil {
@@ -335,6 +357,11 @@ func TestHysteriaAuthStall(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer udp.Close()
+	if partial {
+		// Force the handshake to span multiple datagrams, even with small keys.
+		cert.Certificate = append(cert.Certificate, cert.Certificate[0], cert.Certificate[0])
+		udp = &partialServerFlight{PacketConn: udp}
+	}
 	server, err := quic.Listen(udp, &qtls.Config{
 		NextProtos:   []string{"h3"},
 		Certificates: []qtls.Certificate{{Certificate: cert.Certificate, PrivateKey: cert.PrivateKey}},
@@ -354,8 +381,22 @@ func TestHysteriaAuthStall(t *testing.T) {
 	r := probe(t.Context(), node, []string{"https://example.com/", "https://example.org/"})
 	line := r.line()
 	fields := strings.Fields(line)
-	if len(fields) != 19 || fields[14] != "1" || fields[16] == "0" || fields[17] == "0" || fields[18] != "1" {
+	if partial {
+		if len(fields) != 19 || fields[14] != "2" || fields[16] == "0" || fields[17] == "0" || fields[18] != "0" {
+			t.Fatalf("expected a second dial after a partial handshake: %s", line)
+		}
+		return
+	}
+	if len(fields) != 20 || fields[19] != "1" || fields[14] != "1" || fields[16] == "0" || fields[17] == "0" || fields[18] != "1" {
 		t.Fatalf("expected completed QUIC and a stalled session setup: %s", line)
+	}
+	if nextCheck(r, 1) != time.Second || nextCheck(r, 2) != 20*time.Second || nextCheck(r, 3) != 20*time.Second {
+		t.Fatal("one fast retry expected, followed by backoff")
+	}
+	other := r
+	other.sites[1].setup = nil
+	if nextCheck(other, 1) != 5*time.Second || nextCheck(probeResult{delay: 1}, 0) != 2*time.Minute {
+		t.Fatal("a single timeout must not accelerate unrelated checks")
 	}
 	t.Logf("Local QUIC complete, no proxy authentication response: %s", line)
 }

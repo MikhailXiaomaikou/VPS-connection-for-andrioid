@@ -10,6 +10,8 @@ import android.os.Handler;
 import java.io.DataOutputStream;
 import java.io.IOException;
 import java.util.Objects;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 import static android.net.NetworkCapabilities.*;
 
@@ -39,6 +41,45 @@ final class Uplink extends ConnectivityManager.NetworkCallback {
             out.writeLong(offline ? -1 : network == null ? 0 : network.getNetworkHandle());
             out.flush();
         }
+    }
+
+    // One writer for the lifetime of the ready tunnel. Never wait for a core
+    // heartbeat to publish a handover, and never write on the UI thread.
+    final class Commands {
+        private final ExecutorService writer = Executors.newSingleThreadExecutor();
+        private final DataOutputStream output;
+        private final Runnable failed;
+
+        Commands(DataOutputStream output, Runnable failed) {
+            this.output = output;
+            this.failed = failed;
+        }
+
+        void changed() { post(path, false); }
+        void check() { post(path, true); }
+
+        private synchronized void post(Path selected, boolean check) {
+            if (writer.isShutdown()) return;
+            writer.execute(() -> {
+                if (selected != path || (check && selected.offline)) return;
+                try {
+                    if (check) {
+                        output.writeLong(-1);
+                        output.writeLong(selected.generation);
+                        output.flush();
+                    } else selected.write(output);
+                } catch (IOException broken) {
+                    // An incomplete control frame cannot safely be retried.
+                    synchronized (this) {
+                        if (writer.isShutdown()) return;
+                        writer.shutdownNow();
+                    }
+                    failed.run();
+                }
+            });
+        }
+
+        synchronized void close() { writer.shutdownNow(); }
     }
 
     private final Runnable onChange;

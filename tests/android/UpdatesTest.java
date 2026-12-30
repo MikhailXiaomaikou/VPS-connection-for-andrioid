@@ -239,11 +239,17 @@ public class UpdatesTest {
         assertTrue(ready.text().contains("收到 2600 字节"));
         assertTrue(ready.text().contains("已处理 4 包"));
         assertTrue(ready.text().contains("认证日志"));
+        Diagnostics written = new Diagnostics(Diagnostics.Result.parse(base + "1 22 7 3802 1 1"),
+                "移动数据", Uplink.Validation.VALIDATED, "hysteria2", false);
+        assertTrue(written.summary().contains("认证请求已写入"));
+        assertTrue(written.text().contains("无法确认服务端是否收到"));
+        assertFalse(ready.text().contains("请求已写入"));
     }
     @Test public void malformedSharedSetupReportsAreRejected() {
         String base = "PROBE 8 -4 4 1 -4 0 0 15001 1 -4 0 0 13502 ";
         for (String stats : new String[]{"0 7 0 0 0", "3 7 0 0 0", "2 -1 0 0 0", "2 7 -1 0 0",
                 "1 7 0 -1 0", "1 7 1 0 0", "1 7 0 0 1", "1 7 0 0 2", "1 7 0 0",
+                "1 7 1 10 0 1", "1 7 1 10 1 2", "1 7 1 10 1 0",
                 "1 7 0 0 0 0", "1 7 private 0 0", "1 7 0 9223372036854775808 0"}) {
             assertNull(stats, Diagnostics.Result.parse(base + stats));
         }

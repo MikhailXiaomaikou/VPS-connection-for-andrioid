@@ -22,7 +22,6 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
-import java.util.concurrent.atomic.AtomicLong;
 
 public final class TunnelService extends VpnService {
     static final String STOP = "dev.vpslink.STOP";
@@ -147,7 +146,7 @@ public final class TunnelService extends VpnService {
         volatile Process child;
         volatile boolean cancelled;
         final Uplink uplink = new Uplink(this::networkChanged);
-        final AtomicLong requested = new AtomicLong(-1);
+        Uplink.Commands commands;
         String protocol;
         boolean wifiPassed, cellularPassed;
         boolean ready;
@@ -155,6 +154,7 @@ public final class TunnelService extends VpnService {
         Session(int index) { this.index = index; }
 
         void cancel() {
+            if (commands != null) commands.close();
             uplink.close();
             cancelled = true;
             interrupt();
@@ -174,19 +174,21 @@ public final class TunnelService extends VpnService {
             Uplink.Path path = uplink.path;
             latestReport = null;
             inspecting = !path.offline;
+            commands.changed();
             try { setUnderlyingNetworks(path.underlying()); }
             catch (RuntimeException ignored) { /* VPN may have just been revoked. */ }
             if (path.offline) update(WAITING, "网络已断开，恢复后将自动重连");
             else update(RECONNECTING, path.name + "  ·  正在重新连接节点");
         }
 
-        private void started(Uplink.Path initial, String address) {
+        private void started(Uplink.Path initial, String address, DataOutputStream output) {
             if (current != this) return;
+            commands = uplink.new Commands(output, () -> child.destroyForcibly());
             updateSocket = address;
             ready = true;
             requestCheck = () -> {
                 inspecting = true;
-                requested.set(uplink.path.generation);
+                commands.check();
             };
             since = SystemClock.elapsedRealtime();
             if (initial != uplink.path || initial.offline) networkChanged();
@@ -257,20 +259,7 @@ public final class TunnelService extends VpnService {
                     error = "隧道已停止，请重新连接。";
                     BufferedReader in = new BufferedReader(new InputStreamReader(socket.getInputStream(), StandardCharsets.UTF_8));
                     String line;
-                    Uplink.Path sentPath = initial;
                     while (!cancelled && (line = in.readLine()) != null) {
-                        // The core sends a heartbeat every second even when offline. This
-                        // lets one worker own all writes and coalesce quick handovers.
-                        Uplink.Path latest = uplink.path;
-                        if (sentPath != latest) {
-                            latest.write(output);
-                            sentPath = latest;
-                        }
-                        if (requested.getAndSet(-1) == latest.generation && !latest.offline) {
-                            output.writeLong(-1);
-                            output.writeLong(latest.generation);
-                            output.flush();
-                        }
                         if (line.equals("CONFIG")) {
                             error = "节点参数不完整或不受支持，请切换节点。";
                             break;
@@ -278,7 +267,7 @@ public final class TunnelService extends VpnService {
                             error = "内核无法接管 VPN，请重新连接。";
                             break;
                         } else if (line.equals("READY")) {
-                            main.post(() -> started(initial, address));
+                            main.post(() -> started(initial, address, output));
                         } else if (line.startsWith("CHECK ")) {
                             long generation = Long.parseLong(line.substring(6));
                             main.post(() -> {

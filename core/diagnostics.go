@@ -74,21 +74,35 @@ type probeResult struct {
 	sites          [2]measurement
 }
 
+// Both sites must have timed out on the same offer. Neither a site failure
+// nor a credential / certificate rejection should trigger a fast retry.
+func (r probeResult) sharedTimeout() setupObserver {
+	a, b := r.sites[0], r.sites[1]
+	if r.delay != -4 || a.setup == nil || b.setup == nil {
+		return nil
+	}
+	first, _, _, _, _, _ := a.setup.QUICSetup()
+	second, attempts, _, _, _, _ := b.setup.QUICSetup()
+	if first == nil || first != second || attempts < 1 || attempts > 2 {
+		return nil
+	}
+	return b.setup
+}
+
 func (r probeResult) line() string {
 	s := fmt.Sprintf("PROBE %d %d %d", r.generation, r.delay, r.address)
 	for _, m := range r.sites {
 		s += fmt.Sprintf(" %d %d %d %d %d", m.stage, m.code, m.nodeMS, m.tlsMS, m.totalMS)
 	}
-	a, b := r.sites[0], r.sites[1]
-	if r.delay == -4 && a.setup != nil && b.setup != nil {
-		first, _, _, _, _, _ := a.setup.QUICSetup()
-		second, attempts, sent, received, bytes, complete := b.setup.QUICSetup()
-		if first != nil && first == second && attempts >= 1 && attempts <= 2 {
-			done := 0
-			if complete {
-				done = 1
-			}
-			s += fmt.Sprintf(" %d %d %d %d %d", attempts, sent, received, bytes, done)
+	if shared := r.sharedTimeout(); shared != nil {
+		_, attempts, sent, received, bytes, complete := shared.QUICSetup()
+		done := 0
+		if complete {
+			done = 1
+		}
+		s += fmt.Sprintf(" %d %d %d %d %d", attempts, sent, received, bytes, done)
+		if written, ok := shared.(interface{ AuthWritten() bool }); complete && ok && written.AuthWritten() {
+			s += " 1"
 		}
 	}
 	if r.sites[0].quic.rttMS > 0 || r.sites[1].quic.rttMS > 0 {

@@ -102,6 +102,22 @@ func failure(err error) int {
 	return 0
 }
 
+// A timed-out shared offer is discarded by the adapter. Warm a fresh
+// session on the selected node once, then back off on a persistently bad
+// path. Avoid closing unrelated live streams or switching credentials.
+func nextCheck(r probeResult, failures int) time.Duration {
+	if r.delay > 0 {
+		return 2 * time.Minute
+	}
+	if failures > 1 {
+		return 20 * time.Second
+	}
+	if r.sharedTimeout() != nil {
+		return time.Second
+	}
+	return 5 * time.Second
+}
+
 func monitor(conn *net.UnixConn, server *net.UnixListener, cfg *config.Config, node []byte, path networkPath, urls []string) error {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -193,15 +209,10 @@ func monitor(conn *net.UnixConn, server *net.UnixListener, cfg *config.Config, n
 			}
 			if r.delay > 0 {
 				failures = 0
-				check.Reset(2 * time.Minute)
 			} else {
 				failures++
-				if failures == 1 {
-					check.Reset(5 * time.Second)
-				} else {
-					check.Reset(20 * time.Second)
-				}
 			}
+			check.Reset(nextCheck(r, failures))
 		case <-tick.C:
 			up, down := statistic.DefaultManager.Total()
 			if _, err := fmt.Fprintln(conn, "STATS", up, down); err != nil {

@@ -4,12 +4,15 @@ import android.app.AlertDialog;
 import android.content.ClipboardManager;
 import android.content.Intent;
 import android.net.ConnectivityManager;
+import android.net.IpPrefix;
 import android.net.LinkProperties;
+import android.net.RouteInfo;
 import android.net.Network;
 import android.net.NetworkCapabilities;
 import android.net.ProxyInfo;
 import android.os.Looper;
 
+import java.net.InetAddress;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
@@ -89,6 +92,23 @@ public class PhoneDiagnosisTest {
         dialog.getButton(-3).performClick();
         return app.getSystemService(ClipboardManager.class)
                 .getPrimaryClip().getItemAt(0).getText().toString();
+    }
+
+    @Test public void ipv6RouteDoesNotImplyAnIpv4GatewayOrRevealTheAddress() throws Exception {
+        assertTrue(PhoneDiagnosis.capture(cm).text(null).contains("IPv6 默认路由未发现"));
+        LinkProperties links = new LinkProperties();
+        links.setInterfaceName("test0");
+        InetAddress address = InetAddress.getByAddress(new byte[16]);
+        InetAddress gw = InetAddress.getByName("2001:db8::7");
+        RouteInfo route = RouteInfo.class.getConstructor(IpPrefix.class, InetAddress.class, String.class)
+                .newInstance(new IpPrefix(address, 0), gw, "test0");
+        assertTrue(links.addRoute(route));
+        shadowOf(cm).setLinkProperties(active, links);
+        String text = PhoneDiagnosis.capture(cm).text(null);
+        assertTrue(text.contains("IPv6 默认路由已配置"));
+        assertTrue(text.contains("IPv4 网关未发现"));
+        assertFalse(text.contains("2001:"));
+        assertFalse(text.contains("test0"));
     }
 
     @Test public void oneTapWithoutVpnNoImplicitProbeAndSafeCopy() throws Exception {

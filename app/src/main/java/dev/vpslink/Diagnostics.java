@@ -67,7 +67,7 @@ final class Diagnostics {
     private static final class Setup {
         final int attempts;
         final long sent, received, bytes;
-        final boolean complete;
+        final boolean complete, written;
 
         Setup(String[] fields) {
             attempts = Integer.parseInt(fields[14]);
@@ -75,12 +75,15 @@ final class Diagnostics {
             received = Long.parseLong(fields[16]);
             bytes = Long.parseLong(fields[17]);
             complete = fields[18].equals("1");
+            written = fields.length == 20;
+            if (written && (!complete || !fields[19].equals("1"))) throw new IllegalArgumentException();
             if (attempts < 1 || attempts > 2 || sent < 0 || received < 0 || bytes < received
                     || (!complete && !fields[18].equals("0"))
                     || (complete && (sent == 0 || received == 0))) throw new IllegalArgumentException();
         }
 
         String summary() {
+            if (written) return "认证请求已写入，等待响应超时";
             if (complete) return "QUIC 已握手，节点会话建立超时";
             if (bytes > 0) return "收到数据，QUIC 握手超时";
             return sent > 0 ? "QUIC 超时，未观察到回包" : "QUIC 超时，未记录到发包";
@@ -92,10 +95,11 @@ final class Diagnostics {
         }
 
         String advice() {
+            if (written) return "QUIC 已握手，手机已把认证请求交给传输层，无法确认服务端是否收到。请对照服务端认证日志和双向收发记录，检查回程丢包。";
             if (complete) return "请检查 Hysteria2 服务端的认证日志和负载。";
             if (bytes > 0) return "可查看服务端握手日志，核对 UDP 线路是否丢包。";
             if (sent == 0) return "请确认云渡有权使用当前网络，断开后重新连接。";
-            return "可在当前网络试用已导入的 SS 节点，对比 TCP 连接。仅凭超时无法确定故障位置。";
+            return "同机 SS 节点可能共用故障线路，请先实测 TCP 网页。仅凭超时无法确定故障位置。";
         }
     }
 
@@ -111,7 +115,7 @@ final class Diagnostics {
             address = Integer.parseInt(f[3]);
             first = new Site(f, 4, 14);
             second = new Site(f, 9, 18);
-            setup = f.length == 19 ? new Setup(f) : null;
+            setup = (f.length == 19 || f.length == 20) ? new Setup(f) : null;
             if (setup != null && (delay != -4 || !nodeTimeout(first) || !nodeTimeout(second)))
                 throw new IllegalArgumentException();
             if (generation < 0 || first.stage == SKIPPED
@@ -130,7 +134,7 @@ final class Diagnostics {
 
         static Result parse(String line) {
             String[] f = line.split(" ");
-            if ((f.length != 14 && f.length != 19 && f.length != 22) || !f[0].equals("PROBE")) return null;
+            if ((f.length != 14 && f.length != 19 && f.length != 20 && f.length != 22) || !f[0].equals("PROBE")) return null;
             try { return new Result(f); }
             catch (IllegalArgumentException invalid) { return null; }
         }
@@ -204,10 +208,10 @@ final class Diagnostics {
         if (hy2 && result.delay > 0 && passed.nodeMs > 5000)
             return "Hysteria2 建立会话用时较长，网页检测已通过。同一网络下后续请求可复用会话。";
         if (hy2 && a.noReply() && b.noReply())
-            return "两次检测期间，手机发出了 QUIC 数据包，均未收到回包。请在同一地点对比 Wi-Fi 和移动数据，或切换 SS 节点。无法据此确定是否有网络过滤。";
+            return "两次检测期间，手机发出了 QUIC 数据包，均未收到回包。请在同一地点对比 Wi-Fi 和移动数据，并核对服务端收发记录。无法据此确定是否有网络过滤。";
         if (hy2 && (result.delay <= 0 || result.delay >= 5000)
                 && (a.lost >= 3 || b.lost >= 3 || a.rttMs >= 1000 || b.rttMs >= 1000))
-            return "手机与节点之间的 QUIC 往返较慢或出现丢包迹象。请对比同一节点在 Wi-Fi 下的表现，并在移动数据下试用 SS 节点。";
+            return "手机与节点之间的 QUIC 往返较慢或出现丢包迹象。请对比同一节点在 Wi-Fi 下的表现，核对移动网络的上行与回程。";
         if (result.delay >= 5000) {
             String phase = passed.tlsMs >= 5000 ? "网页握手" : passed.nodeMs >= 5000 ? "连接节点" : "网页检测";
             return "已通过代理收到网页响应，但" + phase + "耗时较长。若实际浏览也慢，请对比其他网页和同一网络下的其他节点。";
@@ -234,7 +238,7 @@ final class Diagnostics {
         if (a.stage == WEB || b.stage == WEB)
             return compare + "至少一次已完成 TLS 握手。请试开其他网页，核对节点出口和检测站点是否可用。";
         if (hy2)
-            return compare + "至少一次已建立 Hysteria2 会话。网页握手还需要节点连到目标站点。若仅移动数据失败，可在同一网络试用 SS 节点，对比 UDP 线路和服务器出口。";
+            return compare + "至少一次已建立 Hysteria2 会话。网页握手还需要节点连到目标站点。若仅移动数据失败，请对比上行、回程和服务器出口，同机 SS 也可能受影响。";
         return compare + "节点连接已建立，但未完成网页加密握手。请核对节点参数、服务端出口和线路。"
                 + (protocol.equals("SS") ? "SS 端口能连接也不能证明密码和加密方式正确。" : "");
     }

@@ -7,6 +7,10 @@ import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
+import java.io.IOException;
+import java.io.OutputStream;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -123,5 +127,68 @@ public final class UplinkTest {
         tracker.onLost(wifi);
         available(cell, TRANSPORT_CELLULAR);
         verify(1, wifi);
+    }
+
+    @Test public void sendsChangesImmediatelyAndDiscardsSupersededChecks() throws Exception {
+        CountDownLatch first = new CountDownLatch(1), resume = new CountDownLatch(1);
+        CountDownLatch frames = new CountDownLatch(3);
+        ByteArrayOutputStream wire = new ByteArrayOutputStream() {
+            @Override public void flush() throws IOException {
+                first.countDown();
+                try {
+                    if (!resume.await(3, TimeUnit.SECONDS)) throw new IOException();
+                } catch (InterruptedException e) { throw new IOException(e); }
+                frames.countDown();
+            }
+        };
+        AtomicInteger failures = new AtomicInteger();
+        Uplink.Commands commands = tracker.new Commands(new DataOutputStream(wire), failures::incrementAndGet);
+        try {
+            available(wifi, TRANSPORT_WIFI);
+            commands.changed();
+            assertTrue(first.await(3, TimeUnit.SECONDS)); // No heartbeat or incoming message.
+            commands.check();
+            tracker.onLost(wifi);
+            commands.changed();
+            commands.check();
+            available(cell, TRANSPORT_CELLULAR);
+            commands.changed();
+            commands.check();
+            resume.countDown();
+            assertTrue(frames.await(3, TimeUnit.SECONDS));
+            try (DataInputStream in = new DataInputStream(new ByteArrayInputStream(wire.toByteArray()))) {
+                assertEquals(1, in.readLong());
+                assertEquals(wifi.getNetworkHandle(), in.readLong());
+                assertEquals(3, in.readLong());
+                assertEquals(cell.getNetworkHandle(), in.readLong());
+                assertEquals(-1, in.readLong());
+                assertEquals(3, in.readLong());
+                assertEquals(-1, in.read());
+            }
+            assertEquals(0, failures.get());
+        } finally {
+            resume.countDown();
+            commands.close();
+        }
+    }
+
+    @Test public void brokenControlChannelStopsAfterOneError() throws Exception {
+        CountDownLatch broken = new CountDownLatch(1);
+        AtomicInteger writes = new AtomicInteger();
+        OutputStream wire = new OutputStream() {
+            @Override public void write(int value) throws IOException {
+                writes.incrementAndGet();
+                throw new IOException();
+            }
+        };
+        Uplink.Commands commands = tracker.new Commands(new DataOutputStream(wire), broken::countDown);
+        try {
+            available(cell, TRANSPORT_CELLULAR);
+            commands.changed();
+            commands.check();
+            assertTrue(broken.await(3, TimeUnit.SECONDS));
+            commands.changed();
+            assertEquals(1, writes.get());
+        } finally { commands.close(); }
     }
 }

@@ -1,6 +1,10 @@
 --- hysteria2/client.go
 +++ hysteria2/client.go
-@@ -228,6 +228 @@
+@@ -11,0 +12 @@
++	"sync/atomic"
+@@ -14,0 +16 @@
++	"github.com/metacubex/http/httptrace"
+@@ -228,6 +230 @@
 -		select {
 -		case <-pending.done:
 -			return pending.conn, pending.err
@@ -8,7 +12,7 @@
 -			return nil, ctx.Err()
 -		}
 +		return pending.wait(ctx)
-@@ -252,8 +247,2 @@
+@@ -252,8 +249,3 @@
 -	go c.completeOffer(pending, offerCtx)
 -
 -	select {
@@ -17,32 +21,45 @@
 -	case <-ctx.Done():
 -		return nil, ctx.Err()
 -	}
++	offerCtx = context.WithValue(offerCtx, authWriteKey{}, &pending.written)
 +	go c.completeOffer(pending, pending.stats.WithContext(offerCtx))
 +	return pending.wait(ctx)
-@@ -265,0 +255,3 @@
+@@ -265,0 +258,3 @@
 +	if err == nil {
 +		pending.stats.Stop()
 +	}
-@@ -515 +507 @@
+@@ -515 +510 @@
 -	packetConn, quicConn, err := c.quicDialer.DialContext(ctx, serverAddr.String(), packetDialer, c.tlsConfig, c.quicConfig, true)
 +	packetConn, quicConn, err := c.dialNode(ctx, packetDialer, serverAddr)
-@@ -591,0 +584 @@
+@@ -536,0 +532,10 @@
++	// The trace confirms a local HTTP/3 write only. It is not a server ACK.
++	if written, ok := ctx.Value(authWriteKey{}).(*atomic.Bool); ok {
++		ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
++			WroteRequest: func(info httptrace.WroteRequestInfo) {
++				if info.Err == nil {
++					written.Store(true)
++				}
++			},
++		})
++	}
+@@ -591,0 +597 @@
 +		session:     conn.quicConn,
-@@ -648,0 +642 @@
+@@ -648,0 +655,2 @@
 +	stats     quic.DialStats
-@@ -699,0 +694 @@
++	written   atomic.Bool
+@@ -699,0 +708 @@
 +	session *quic.Conn
-@@ -703,0 +699,7 @@
-+}
-+
+@@ -705,0 +715,7 @@
 +// Restrict observers to aggregate path measurements for the session that
 +// owns this stream. Do not expose the transport or its addresses.
 +func (c *clientConn) QUICStats() (time.Duration, uint64, uint64, uint64) {
 +	s := c.session.ConnectionStats()
 +	return s.SmoothedRTT, s.PacketsSent, s.PacketsReceived, s.PacketsLost
++}
++
 --- /dev/null
 +++ hysteria2/mobile.go
-@@ -0,0 +1,101 @@
+@@ -0,0 +1,105 @@
 +package hysteria2
 +
 +import (
@@ -57,12 +74,15 @@
 +	M "github.com/metacubex/sing/common/metadata"
 +)
 +
++type authWriteKey struct{}
 +type setupError struct {
++	written bool
 +	error
 +	stats *quic.DialStats
 +}
 +
-+func (e *setupError) Unwrap() error { return e.error }
++func (e *setupError) AuthWritten() bool { return e.written }
++func (e *setupError) Unwrap() error     { return e.error }
 +
 +// The opaque identity lets two waiters recognize the same shared offer.
 +// No connection, payload or server address is included in a report.
@@ -82,10 +102,11 @@
 +	case <-ctx.Done():
 +		err = ctx.Err()
 +	}
-+	return nil, &setupError{err, &p.stats}
++	return nil, &setupError{p.written.Load(), err, &p.stats}
 +}
 +
-+// For an unresponsive IPv4 endpoint, try an independent IPv4 socket once.
++// One datagram can be only part of a server flight. If the handshake
++// is still incomplete, try an independent IPv4 socket once.
 +// Race only QUIC setup. The original remains eligible and only the winner
 +// sends the HTTP/3 authentication request, with the original deadline.
 +func (c *Client) dialNode(ctx context.Context, listener qtls.PacketDialer, server M.Socksaddr) (net.PacketConn, *quic.Conn, error) {
@@ -124,8 +145,8 @@
 +		case <-ctx.Done():
 +			return nil, nil, errors.Join(prior, context.Cause(ctx))
 +		case <-retry.C:
-+			n, sent, _, bytes, complete := stats.Snapshot()
-+			if n == 1 && sent > 0 && bytes == 0 && !complete && ctx.Err() == nil {
++			n, sent, _, _, complete := stats.Snapshot()
++			if n == 1 && sent > 0 && !complete && ctx.Err() == nil {
 +				pending++
 +				go dial(qtls.PacketDialerFunc(func(ctx context.Context, _ string, addr string, dest netip.AddrPort) (net.PacketConn, error) {
 +					return listener.ListenPacket(ctx, "udp4", addr, dest)

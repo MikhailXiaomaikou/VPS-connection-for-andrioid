@@ -44,20 +44,22 @@ final class PhoneDiagnosis {
             String validation = caps.hasCapability(NET_CAPABILITY_CAPTIVE_PORTAL) ? "需要网页登录"
                     : caps.hasCapability(NET_CAPABILITY_VALIDATED) ? "系统已验证" : "系统尚未验证";
             LinkProperties links = cm.getLinkProperties(active);
-            String gateway = "未知", proxy = "未知";
+            String gateway = "未知", proxy = "未知", ipv6 = "未知";
             if (links != null) {
                 gateway = "未发现";
+                ipv6 = "未发现";
                 for (RouteInfo route : links.getRoutes()) {
                     if (route.isDefaultRoute() && route.getGateway() instanceof Inet4Address
                             && !route.getGateway().isAnyLocalAddress()) {
                         gateway = "已配置";
-                        break;
                     }
+                    if (route.isDefaultRoute() && route.getDestination().getAddress()
+                            instanceof java.net.Inet6Address) ipv6 = "已配置";
                 }
                 proxy = links.getHttpProxy() == null ? "未配置" : "已配置";
             }
             return new PhoneDiagnosis(active, name, name + " · " + validation
-                    + "\nIPv4 网关" + gateway + "  ·  网络代理" + proxy, null);
+                    + "\nIPv4 网关" + gateway + "  ·  IPv6 默认路由" + ipv6 + "\n网络代理" + proxy, null);
         } catch (RuntimeException e) {
             return unavailable("无法读取手机网络状态，请稍后重试。");
         }
