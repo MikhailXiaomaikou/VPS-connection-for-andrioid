@@ -1,0 +1,46 @@
+--- server.go
++++ server.go
+@@ -743 +743,3 @@
+-	if token == nil && s.verifySourceAddress != nil && s.verifySourceAddress(p.remoteAddr) {
++	// Ask QUIC to validate the source with its normal Retry mechanism.
++	// There is no extra transmission on unverified paths.
++	if token == nil && (protectHTTP3(s.tlsConf) || (s.verifySourceAddress != nil && s.verifySourceAddress(p.remoteAddr))) {
+--- connection.go
++++ connection.go
+@@ -312,0 +313,6 @@
++	if protectHTTP3(tlsConf) && clientAddressValidated && retrySrcConnID != nil {
++		if sq, ok := s.sendQueue.(*sendQueue); ok {
++			sq.link.initialFlight(s.conn, monotime.Now())
++		}
++	}
++
+@@ -980,0 +987,5 @@
++	if repairEnabled && c.cryptoStreamHandler.ConnectionState().NegotiatedProtocol == "h3" {
++		if sq, ok := c.sendQueue.(*sendQueue); ok {
++			sq.link.validated(c.conn, now.Sub(c.creationTime), now)
++		}
++	}
+@@ -2732,0 +2744,5 @@
++	if repairEnabled && sendMode == ackhandler.SendPTOAppData && c.perspective == protocol.PerspectiveServer && c.handshakeConfirmed {
++		if sq, ok := c.sendQueue.(*sendQueue); ok {
++			sq.link.timeout(now)
++		}
++	}
+--- send_queue.go
++++ send_queue.go
+@@ -19,0 +20 @@
++	peer    *remoteAddrInfo
+@@ -25,0 +27 @@
++	link        repairSignal // accessed only by the connection producer
+@@ -52 +54 @@
+-	case h.queue <- queueEntry{buf: p, gsoSize: gsoSize, ecn: ecn}:
++	case h.queue <- queueEntry{buf: p, gsoSize: gsoSize, ecn: ecn, peer: h.link.target()}:
+@@ -80,0 +83,2 @@
++	var repeats pacedCopies
++	defer repeats.stop()
+@@ -85,0 +90,2 @@
++		case <-repeats.tick:
++			repeats.flush(h.conn, shouldClose || len(h.queue) > 0)
+@@ -99,0 +106,2 @@
++			} else if e.peer != nil && !shouldClose {
++				repeats.add(e)
