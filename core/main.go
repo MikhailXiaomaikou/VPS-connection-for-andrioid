@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"os"
 	"syscall"
 	"time"
@@ -96,6 +97,17 @@ func nodeOptions(data []byte) (map[string]any, error) {
 		return nil, errors.New("invalid node")
 	}
 	node["name"] = "EXIT"
+	if alt, ok := node["server-ipv6"]; ok {
+		original, _ := node["server"].(string)
+		base, _ := netip.ParseAddr(original)
+		text, _ := alt.(string)
+		peer, _ := netip.ParseAddr(text)
+		if node["type"] != "hysteria2" || !base.Is4() || !peer.Is6() || peer.Zone() != "" ||
+			!netip.MustParsePrefix("2000::/3").Contains(peer) || node["ports"] != nil || node["realm-opts"] != nil ||
+			node["ip-version"] != nil || node["handshake-timeout"] != nil {
+			return nil, errors.New("invalid IPv6 peer")
+		}
+	}
 	if node["type"] == "hysteria2" {
 		if _, explicit := node["handshake-timeout"]; !explicit {
 			node["handshake-timeout"] = 15
@@ -110,7 +122,14 @@ func configuration(data []byte, fd int) (*config.Config, error) {
 		return nil, err
 	}
 	raw := config.DefaultRawConfig()
-	raw.IPv6 = false
+	// Only the proxy endpoint may use IPv6. Leave application traffic,
+	// fake-IP DNS and the Android VPN's IPv4-only routes unchanged.
+	host, _ := node["server"].(string)
+	ip, _ := netip.ParseAddr(host)
+	raw.IPv6 = node["type"] == "hysteria2" && (ip.Is6() || node["server-ipv6"] != nil)
+	raw.Tun.Inet6Address = nil
+	raw.DNS.IPv6 = false
+	selectPeer(node)
 	raw.FindProcessMode = process.FindProcessOff
 	raw.LogLevel = log.SILENT
 	raw.Profile.StoreSelected = false

@@ -171,6 +171,7 @@ final class Diagnostics {
         switch (result.address) {
             case 4: return "IPv4，无需 DNS 解析";
             case 6: return "IPv6，无需 DNS 解析";
+            case 46: return "已配置 IPv4 和 IPv6，本次路径未确认";
             case -1: return "节点域名复查失败";
             case 1: return "节点域名复查通过";
             default: return "域名，由节点适配器处理";
@@ -221,7 +222,7 @@ final class Diagnostics {
         if (result.delay > 0) return a.stage == PASS ? "本次经节点的 HTTPS 请求已通过。"
                 : "备用站点已通过，当前节点可用。首个站点可能暂时不可达。";
         if (result.address == -1) return "手机未能解析节点域名。请核对配置中的服务器地址，换网络后重试。";
-        if (a.code == -9 || b.code == -9) return "请检查节点地址的 IP 版本，优先尝试支持 IPv4 的节点。";
+        if (a.code == -9 || b.code == -9) return "请检查节点的 IP 版本与当前网络是否匹配。有同一服务器的双栈地址时，可为 IPv4 节点设置 IPv6。";
         if (a.code == -7 && b.code == -7) return "连接被拒绝。请检查 VPS 上的代理服务是否运行、端口是否与配置一致。";
         String compare = otherPassed ? "同一节点曾在" + (network.equals("移动数据") ? " Wi-Fi " : "移动数据")
                 + "下通过。" : "";

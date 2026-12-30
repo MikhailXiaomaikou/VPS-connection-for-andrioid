@@ -57,6 +57,40 @@ public final class Profiles {
         public final String name, type, server;
         public final int port;
         private final String config;
+        final boolean supportsIPv6Peer;
+        final String ipv6Peer;
+        private static final String PEER = "server-ipv6";
+
+        private static boolean ipv4(String input) {
+            String[] parts = input.split("\\.", -1);
+            if (parts.length != 4) return false;
+            for (String part : parts) {
+                if (!part.matches("0|[1-9][0-9]{0,2}") || Integer.parseInt(part) > 255) return false;
+            }
+            return true;
+        }
+
+        // Accept only an unscoped public IPv6 literal. Never look up a hostname.
+        private static boolean publicIPv6(String input) {
+            if (!input.matches("[23][a-fA-F0-9]{3}:[a-fA-F0-9:]{1,34}")) return false;
+            int gap = input.indexOf("::");
+            if (gap != input.lastIndexOf("::") || (input.endsWith(":") && !input.endsWith("::"))) return false;
+            int groups = 0;
+            for (String part : input.split(":", -1)) {
+                if (part.length() > 4) return false;
+                if (!part.isEmpty()) groups++;
+            }
+            return gap < 0 ? groups == 8 : groups < 8;
+        }
+
+        Node withIPv6Peer(String address) {
+            if (!supportsIPv6Peer || (!address.isEmpty() && !publicIPv6(address)))
+                throw new InputError("请填写同一服务器的公网 IPv6 地址，不含端口。");
+            Map<Object,Object> copy = new LinkedHashMap<>((Map<?,?>)load(config));
+            if (address.isEmpty()) copy.remove(PEER);
+            else copy.put(PEER, address);
+            return new Node(copy);
+        }
 
         private Node(Map<?, ?> proxy) {
             type = string(proxy.get("type")).toLowerCase(Locale.ROOT);
@@ -75,6 +109,12 @@ public final class Profiles {
             port = Integer.parseInt(rawPort);
             if (port < 1 || port > 65535) throw new IllegalArgumentException();
 
+            supportsIPv6Peer = type.equals("hysteria2") && ipv4(server)
+                    && !proxy.containsKey("ports") && !proxy.containsKey("realm-opts")
+                    && !proxy.containsKey("ip-version") && !proxy.containsKey("handshake-timeout");
+            ipv6Peer = proxy.containsKey(PEER) ? string(proxy.get(PEER)) : "";
+            if (proxy.containsKey(PEER) && (!supportsIPv6Peer || !publicIPv6(ipv6Peer)))
+                throw new IllegalArgumentException();
             Map<Object, Object> normalized = new LinkedHashMap<>(proxy);
             normalized.put("type", type);
             normalized.put("name", name);
@@ -212,6 +252,7 @@ public final class Profiles {
                 String option = key.toLowerCase(Locale.ROOT).replace('_', '-');
                 Object item = entry.getValue();
                 if (DISALLOWED.contains(option)
+                        || (option.equals(Node.PEER) && !key.equals(Node.PEER))
                         || (option.equals("plugin") && !PLUGINS.contains(item))
                         || (option.equals("private-key") && !(wireGuard && string(item).matches("[A-Za-z0-9+/]{43}=")))
                         || (option.equals("skip-cert-verify") && !Boolean.FALSE.equals(item))) {

@@ -112,6 +112,45 @@ public class PasteTest {
         apply(d);
         assertEquals(field("error"),"Paris",field("title"));
     }
+    @Test public void editPeerPreservesSelectionCredentialsAndOtherNodes() throws Exception {
+        String hy = "  - {name: Second, type: hysteria2, server: '192.0.2.1', port: 443,"
+                + " sni: example.org, fingerprint: 'pin', password: 'SENSITIVE'}";
+        apply(clip("proxies:\n"+NODE+"\n"+hy));
+        assertEquals(field("error"), 2, new Vault(app).load().size());
+        // The activity may not have window focus after importing.
+        if (!ShadowAlertDialog.getLatestAlertDialog().isShowing()) {
+            TextView manage=ReflectionHelpers.getField(app,"manage");
+            assertTrue(manage.performClick());
+        }
+        AlertDialog choose=ShadowAlertDialog.getLatestAlertDialog();
+        assertNotNull(choose.getListView());
+        choose.getListView().performItemClick(null,1,1);
+        assertEquals("Second",field("title"));
+        Vault vault=new Vault(app);
+        java.util.List<Profiles.Node> original=vault.load();
+        AlertDialog dialog=pick(3);
+        EditText input=edit(dialog.getWindow().getDecorView());
+        assertTrue((dialog.getWindow().getAttributes().flags & WindowManager.LayoutParams.FLAG_SECURE)!=0);
+        assertFalse(input.isSaveEnabled());
+        input.setText("not-a-host");
+        dialog.getButton(-1).performClick();
+        assertTrue(dialog.isShowing());
+        assertNotNull(input.getError());
+        assertEquals(original.get(1).json(),vault.load().get(1).json());
+        input.setText("2001:db8::2");
+        dialog.getButton(-1).performClick();
+        awaitIO();
+        assertEquals("Second",field("title"));
+        assertTrue(field("subtitle").contains("IPv6 优先"));
+        assertFalse(field("subtitle").contains("2001:"));
+        assertFalse(new String(Files.readAllBytes(new File(app.getNoBackupFilesDir(),"nodes.bin").toPath())).contains("2001:db8"));
+        assertEquals(original.get(0).json(),vault.load().get(0).json());
+        assertEquals("2001:db8::2",vault.load().get(1).ipv6Peer);
+        pick(3).getButton(-3).performClick();
+        awaitIO();
+        assertEquals(original.get(1).json(),vault.load().get(1).json());
+        assertEquals("Second",field("title"));
+    }
     @Test public void shareLinkToVault() throws Exception {
         File exe=new File("build/host-link");
         File dir=Files.createTempDirectory("libdir").toFile();

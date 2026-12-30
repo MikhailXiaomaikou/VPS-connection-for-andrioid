@@ -62,7 +62,7 @@ func observeQUIC(observer quicObserver, sample *quicSample) func() {
 }
 
 type measurement struct {
-	stage, code            int
+	stage, code, family    int
 	nodeMS, tlsMS, totalMS int
 	quic                   quicSample
 	setup                  setupObserver
@@ -157,6 +157,9 @@ func measure(ctx context.Context, proxy C.Proxy, address string, dialLimit time.
 	defer stream.Close()
 	m.nodeMS = elapsedMS(start)
 	if proxy.Type() == C.Hysteria2 {
+		if peer, ok := common.Cast[interface{ QUICFamily() int }](stream); ok {
+			m.family = peer.QUICFamily()
+		}
 		if observer, ok := common.Cast[quicObserver](stream); ok {
 			defer observeQUIC(observer, &m.quic)()
 		}
@@ -267,6 +270,18 @@ func probe(ctx context.Context, proxy C.Proxy, urls []string) (r probeResult) {
 		}
 	}
 	r.sites = checkSites(ctx, proxy, urls, 1500*time.Millisecond)
+	// The configured address can be IPv4 even when IPv6 won setup.
+	// Read the real peer from this stream, not a new lookup or probe.
+	if r.address == 4 {
+		for _, m := range r.sites {
+			if m.family == 4 || m.family == 6 {
+				r.address = m.family
+				if m.stage == complete {
+					break
+				}
+			}
+		}
+	}
 	for i, m := range r.sites {
 		if m.stage == unused {
 			break

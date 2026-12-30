@@ -74,6 +74,25 @@ public final class ProfilesTest {
         reject("proxies: []");
         reject(START + "}]\n---\n" + START + "}]");
         reject(new String(new char[Profiles.MAX_BYTES + 1]));
+        String hy = "{name: alpha, type: hysteria2, server: '192.0.2.1', port: 443, "
+                + "sni: example.com, password: 'SENSITIVE', fingerprint: 'pin', skip-cert-verify: false}";
+        Profiles.Node orig = Profiles.parse(hy).get(0);
+        check(orig.supportsIPv6Peer && orig.ipv6Peer.isEmpty());
+        Profiles.Node peer = orig.withIPv6Peer("2001:db8::6");
+        check(peer.json().contains("2001:db8::6") && orig.json().equals(peer.withIPv6Peer("").json()));
+        check(peer.json().equals(Profiles.parse(peer.json()).get(0).json()));
+        for (String invalid : new String[]{"localhost", "fe80::1%wlan0", "2001:::1", "ff02::1",
+                "fd00::1", "::", "::ffff:192.0.2.1", "[2001:db8::a]:443", "2001:db8::1%zone"})
+            reject(peer.json().replace("2001:db8::6",invalid));
+        check(orig.withIPv6Peer("2001:db8::").supportsIPv6Peer);
+        check(orig.withIPv6Peer("2001:0db8:ABCD:1234:5678:9abc:def0:0001").supportsIPv6Peer);
+        reject(peer.json().replace("server-ipv6", "Server-IPv6"));
+        reject(peer.json().replace("2001:db8::6","2001:db8:1:2:3:4:5:6::"));
+        reject(peer.json().replace("2001:db8::6","2001::1:"));
+        reject(peer.json().replace("2001:db8::6","2001::12345"));
+        reject(peer.json().replace("hysteria2","trojan"));
+        reject(peer.json().replace("192.0.2.1","example.org"));
+        check(!Profiles.parse(hy.replace("port: 443","port: 443, ports: '440-450'")).get(0).supportsIPv6Peer);
         System.out.println("ProfilesTest passed " + checks + " checks");
     }
 }

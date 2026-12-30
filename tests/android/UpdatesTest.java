@@ -189,6 +189,13 @@ public class UpdatesTest {
         assertNull(Diagnostics.Result.parse("PROBE 7 -4 4 2 -4 26 0 5011"));
         assertNull(Diagnostics.Result.parse("PROBE 7 92 4 2 -4 26 0 5011 2 -4 38 0 9001"));
     }
+    @Test public void showActualFamilyAndAvoidAttributingDualFailureToIpv4() {
+        Diagnostics ok = diagnostic("PROBE 7 925 6 4 204 480 220 925 0 0 0 0 0");
+        assertTrue(ok.text().contains("IPv6，无需 DNS"));
+        Diagnostics failed = diagnostic("PROBE 7 -4 46 1 -4 0 0 15000 1 -4 0 0 15000");
+        assertTrue(failed.text().contains("IPv4 和 IPv6，本次路径未确认"));
+    }
+
     @Test public void hysteria2DistinguishesSetupFromWebHandshake() {
         Diagnostics mixed = new Diagnostics(Diagnostics.Result.parse(
                 "PROBE 8 -4 4 1 -4 0 0 5001 2 -4 7047 0 9000"),

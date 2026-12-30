@@ -4,7 +4,14 @@
 +	"sync/atomic"
 @@ -14,0 +16 @@
 +	"github.com/metacubex/http/httptrace"
-@@ -228,6 +230 @@
+@@ -36,0 +39 @@
++	ServerIPv6         netip.Addr
+@@ -62,0 +66,2 @@
++	serverIPv6         netip.Addr
++	retryIPv4          atomic.Bool
+@@ -148,0 +154 @@
++		serverIPv6:         options.ServerIPv6,
+@@ -228,6 +234 @@
 -		select {
 -		case <-pending.done:
 -			return pending.conn, pending.err
@@ -12,7 +19,7 @@
 -			return nil, ctx.Err()
 -		}
 +		return pending.wait(ctx)
-@@ -252,8 +249,3 @@
+@@ -252,8 +253,3 @@
 -	go c.completeOffer(pending, offerCtx)
 -
 -	select {
@@ -24,14 +31,14 @@
 +	offerCtx = context.WithValue(offerCtx, authWriteKey{}, &pending.written)
 +	go c.completeOffer(pending, pending.stats.WithContext(offerCtx))
 +	return pending.wait(ctx)
-@@ -265,0 +258,3 @@
+@@ -265,0 +262,3 @@
 +	if err == nil {
 +		pending.stats.Stop()
 +	}
-@@ -515 +510 @@
+@@ -515 +514 @@
 -	packetConn, quicConn, err := c.quicDialer.DialContext(ctx, serverAddr.String(), packetDialer, c.tlsConfig, c.quicConfig, true)
 +	packetConn, quicConn, err := c.dialNode(ctx, packetDialer, serverAddr)
-@@ -536,0 +532,10 @@
+@@ -536,0 +536,10 @@
 +	// The trace confirms a local HTTP/3 write only. It is not a server ACK.
 +	if written, ok := ctx.Value(authWriteKey{}).(*atomic.Bool); ok {
 +		ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
@@ -42,24 +49,32 @@
 +			},
 +		})
 +	}
-@@ -591,0 +597 @@
+@@ -538,0 +548,5 @@
++		// A completed IPv6 handshake can still stall during authentication.
++		// Warm the original IPv4 path once on retry, never retry a rejected credential.
++		if c.serverIPv6.IsValid() && ctx.Err() == context.DeadlineExceeded && peerFamily(quicConn) == 6 {
++			c.retryIPv4.Store(true)
++		}
+@@ -591,0 +606 @@
 +		session:     conn.quicConn,
-@@ -648,0 +655,2 @@
+@@ -648,0 +664,2 @@
 +	stats     quic.DialStats
 +	written   atomic.Bool
-@@ -699,0 +708 @@
+@@ -699,0 +717 @@
 +	session *quic.Conn
-@@ -705,0 +715,7 @@
+@@ -703,0 +722,9 @@
++}
++
 +// Restrict observers to aggregate path measurements for the session that
 +// owns this stream. Do not expose the transport or its addresses.
++func (c *clientConn) QUICFamily() int { return peerFamily(c.session) }
++
 +func (c *clientConn) QUICStats() (time.Duration, uint64, uint64, uint64) {
 +	s := c.session.ConnectionStats()
 +	return s.SmoothedRTT, s.PacketsSent, s.PacketsReceived, s.PacketsLost
-+}
-+
 --- /dev/null
 +++ hysteria2/mobile.go
-@@ -0,0 +1,105 @@
+@@ -0,0 +1,129 @@
 +package hysteria2
 +
 +import (
@@ -105,14 +120,31 @@
 +	return nil, &setupError{p.written.Load(), err, &p.stats}
 +}
 +
-+// One datagram can be only part of a server flight. If the handshake
-+// is still incomplete, try an independent IPv4 socket once.
-+// Race only QUIC setup. The original remains eligible and only the winner
-+// sends the HTTP/3 authentication request, with the original deadline.
++func peerFamily(conn *quic.Conn) int {
++	if peer, ok := conn.RemoteAddr().(*net.UDPAddr); ok {
++		if peer.IP.To4() != nil {
++			return 4
++		}
++		if peer.IP.To16() != nil {
++			return 6
++		}
++	}
++	return 0
++}
++
++// Race only QUIC setup, under the existing offer deadline. Just the winner
++// sends credentials. A configured IPv6 peer shares the port, SNI, and pins.
++// Without that peer, retain the slow or partial IPv4 handshake recovery.
 +func (c *Client) dialNode(ctx context.Context, listener qtls.PacketDialer, server M.Socksaddr) (net.PacketConn, *quic.Conn, error) {
 +	stats := quic.DialStatsFromContext(ctx)
 +	if stats == nil || c.handshakeTimeout < 8*time.Second || !server.IsIPv4() || c.realmOptions != nil {
 +		return c.quicDialer.DialContext(ctx, server.String(), listener, c.tlsConfig, c.quicConfig, true)
++	}
++	first, delay := server, 4*time.Second
++	dual := c.serverIPv6.IsValid() && len(c.serverPorts) == 0 && !c.retryIPv4.Swap(false)
++	if dual {
++		first = M.SocksaddrFrom(c.serverIPv6, server.Port)
++		delay = 800 * time.Millisecond
 +	}
 +	ctx, cancel := context.WithCancel(ctx)
 +	defer cancel()
@@ -122,8 +154,8 @@
 +		err error
 +	}
 +	results := make(chan result)
-+	dial := func(l qtls.PacketDialer) {
-+		pc, qc, err := c.quicDialer.DialContext(ctx, server.String(), l, c.tlsConfig.Clone(), c.quicConfig.Clone(), true)
++	dial := func(target M.Socksaddr, l qtls.PacketDialer) {
++		pc, qc, err := c.quicDialer.DialContext(ctx, target.String(), l, c.tlsConfig.Clone(), c.quicConfig.Clone(), true)
 +		select {
 +		case results <- result{pc, qc, err}:
 +		case <-ctx.Done():
@@ -135,10 +167,18 @@
 +			}
 +		}
 +	}
-+	go dial(listener)
-+	retry := time.NewTimer(4 * time.Second)
++	go dial(first, listener)
++	retry := time.NewTimer(delay)
 +	defer retry.Stop()
 +	pending := 1
++	started := false
++	startIPv4 := func() {
++		started = true
++		pending++
++		go dial(server, qtls.PacketDialerFunc(func(ctx context.Context, _ string, addr string, dest netip.AddrPort) (net.PacketConn, error) {
++			return listener.ListenPacket(ctx, "udp4", addr, dest)
++		}))
++	}
 +	var prior error
 +	for {
 +		select {
@@ -146,21 +186,20 @@
 +			return nil, nil, errors.Join(prior, context.Cause(ctx))
 +		case <-retry.C:
 +			n, sent, _, _, complete := stats.Snapshot()
-+			if n == 1 && sent > 0 && !complete && ctx.Err() == nil {
-+				pending++
-+				go dial(qtls.PacketDialerFunc(func(ctx context.Context, _ string, addr string, dest netip.AddrPort) (net.PacketConn, error) {
-+					return listener.ListenPacket(ctx, "udp4", addr, dest)
-+				}))
++			if !started && !complete && ctx.Err() == nil && (dual || n == 1 && sent > 0) {
++				startIPv4()
 +			}
 +		case r := <-results:
 +			pending--
-+			if r.err == nil || prior == nil && pending == 0 {
-+				return r.pc, r.qc, r.err
++			if r.err == nil {
++				return r.pc, r.qc, nil
++			}
++			if dual && !started && ctx.Err() == nil {
++				startIPv4()
 +			}
 +			if pending == 0 {
 +				return nil, nil, errors.Join(prior, r.err)
 +			}
-+			// Preserve a specific cause (e.g. certificate failure) if the other dial times out.
 +			prior = r.err
 +		}
 +	}

@@ -6,6 +6,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -16,6 +17,7 @@ import (
 	"time"
 
 	"github.com/metacubex/mihomo/adapter"
+	"github.com/metacubex/mihomo/component/dialer"
 	"github.com/metacubex/mihomo/component/iface"
 	"github.com/metacubex/mihomo/component/resolver"
 	"github.com/metacubex/mihomo/config"
@@ -36,6 +38,24 @@ type networkPath struct {
 	Handle     int64
 }
 
+// UDP connect checks the kernel route without sending a packet. Use the
+// exact Android Network chosen for this generation, even when both radios
+// are up. Re-read the original node on handover, never persist a failed path.
+func selectPeer(node map[string]any) {
+	ip, _ := node["server-ipv6"].(string)
+	if ip == "" || dialer.DefaultSocketHook == nil {
+		return
+	}
+	d := net.Dialer{Control: dialer.DefaultSocketHook}
+	port, _ := node["port"].(float64)
+	conn, err := d.Dial("udp6", net.JoinHostPort(ip, fmt.Sprint(int(port))))
+	if err != nil {
+		delete(node, "server-ipv6")
+		return
+	}
+	_ = conn.Close()
+}
+
 func changeNetwork(cfg *config.Config, data []byte, path networkPath) error {
 	activeNetwork.Store(path.Handle)
 	iface.FlushCache()
@@ -51,6 +71,7 @@ func changeNetwork(cfg *config.Config, data []byte, path networkPath) error {
 		if err != nil {
 			return err
 		}
+		selectPeer(node)
 		next, err := adapter.ParseProxy(node, adapter.WithTunnelForAPI(tunnel.Tunnel))
 		if err != nil {
 			return err
@@ -119,6 +140,12 @@ func nextCheck(r probeResult, failures int) time.Duration {
 }
 
 func monitor(conn *net.UnixConn, server *net.UnixListener, cfg *config.Config, node []byte, path networkPath, urls []string) error {
+	var profile struct {
+		Alternate string `json:"server-ipv6"`
+	}
+	if err := json.Unmarshal(node, &profile); err != nil {
+		return errors.New("invalid node")
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	route, stopRoute := context.WithCancel(ctx)
@@ -204,6 +231,9 @@ func monitor(conn *net.UnixConn, server *net.UnixListener, cfg *config.Config, n
 				continue
 			}
 			running = false
+			if profile.Alternate != "" && r.sites[0].family == 0 && r.sites[1].family == 0 {
+				r.address = 46 // Neither stream established the active address family.
+			}
 			if _, err := io.WriteString(conn, r.line()); err != nil {
 				return err
 			}

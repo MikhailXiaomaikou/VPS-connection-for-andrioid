@@ -1,7 +1,8 @@
 --- adapter/outbound/hysteria2.go
 +++ adapter/outbound/hysteria2.go
-@@ -208 +208,12 @@
--	clientOptions := hysteria2.ClientOptions{
+@@ -42,0 +43 @@
++	ServerIPv6        string     `proxy:"server-ipv6,omitempty"`
+@@ -207,0 +209,18 @@
 +	// Start at QUIC's minimum UDP payload on small-MTU links. Keep path
 +	// MTU discovery enabled so a larger path can still use larger packets.
 +	quicConfig.InitialPacketSize = 1200
@@ -13,11 +14,18 @@
 +		quicConfig.HandshakeIdleTimeout = timeout
 +	}
 +
-+	clientOptions := hysteria2.ClientOptions{
++	var alternate netip.Addr
++	if option.ServerIPv6 != "" {
++		alternate, err = netip.ParseAddr(option.ServerIPv6)
++		if err != nil || !alternate.Is6() || alternate.Is4In6() || alternate.Zone() != "" {
++			return nil, errors.New("invalid Hysteria2 IPv6 peer")
++		}
++	}
+@@ -208,0 +228 @@
++		ServerIPv6:         alternate,
 --- tunnel/tunnel.go
 +++ tunnel/tunnel.go
-@@ -427 +427,9 @@
--func handleUDPConn(packet C.PacketAdapter) {
+@@ -426,0 +427,8 @@
 +// The initial Hysteria2 session can outlast the ordinary flow timeout.
 +func flowDialTimeout(proxy C.Proxy, fallback time.Duration) time.Duration {
 +	if proxy.Type() == C.Hysteria2 {
@@ -26,7 +34,6 @@
 +	return fallback
 +}
 +
-+func handleUDPConn(packet C.PacketAdapter) {
 @@ -474 +482 @@
 -			ctx, cancel := context.WithTimeout(context.Background(), C.DefaultUDPTimeout)
 +			ctx, cancel := context.WithTimeout(context.Background(), flowDialTimeout(proxy, C.DefaultUDPTimeout))

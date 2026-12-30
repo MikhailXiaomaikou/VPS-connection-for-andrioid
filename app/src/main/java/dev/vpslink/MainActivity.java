@@ -29,6 +29,7 @@ import java.io.IOException;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
@@ -200,7 +201,7 @@ public final class MainActivity extends Activity {
         importButton.setBackground(shape(TEAL,16,0));
         importButton.setOnClickListener(v -> imports());
         add(body,importButton,FILL,54,16,0);
-        add(body,label("全局代理   ·   IPv4   ·   配置仅保存在本机",12,SUB,false),FILL,WRAP,16,0);
+        add(body,label("应用流量 IPv4 全局代理   ·   配置仅存本机",12,SUB,false),FILL,WRAP,16,0);
         LinearLayout footer = column(false);
         TextView updateAction = label("",14,TEAL,true);
         updates = new AppUpdates(this,updateAction,updateBanner);
@@ -241,7 +242,8 @@ public final class MainActivity extends Activity {
         manage.setText(empty ? "" : nodes.size()+" 个节点  ›");
         Profiles.Node n = empty ? null : nodes.get(selected);
         title.setText(empty ? "尚未添加节点" : n.name);
-        subtitle.setText(empty ? "支持粘贴节点、订阅或 YAML" : n.type.toUpperCase(Locale.ROOT)+"   ·   "+n.server);
+        subtitle.setText(empty ? "支持粘贴节点、订阅或 YAML" : n.type.toUpperCase(Locale.ROOT)+"   ·   "
+                +(n.ipv6Peer.isEmpty() ? n.server : "IPv6 优先 · IPv4 备用"));
         importButton.setText(empty ? "＋  导入配置" : "管理配置");
         importButton.setEnabled(!busy && !active);
         importButton.setAlpha(importButton.isEnabled()?1:.5f);
@@ -421,6 +423,8 @@ public final class MainActivity extends Activity {
         if (!editable()) return;
         String[] items = nodes.isEmpty()
                 ? new String[]{"从剪贴板导入","手动粘贴或输入","选择配置文件"}
+                : nodes.get(selected).supportsIPv6Peer
+                ? new String[]{"从剪贴板导入","手动粘贴或输入","选择配置文件","当前节点的 IPv6","删除本机配置"}
                 : new String[]{"从剪贴板导入","手动粘贴或输入","选择配置文件","删除本机配置"};
         new AlertDialog.Builder(this).setTitle(nodes.isEmpty() ? "导入配置" : "管理配置")
                 .setItems(items,(d,i) -> {
@@ -430,7 +434,8 @@ public final class MainActivity extends Activity {
                         Intent pick = new Intent(Intent.ACTION_OPEN_DOCUMENT)
                                 .addCategory(Intent.CATEGORY_OPENABLE).setType("*/*");
                         startActivityForResult(pick,FILE);
-                    } else new AlertDialog.Builder(this).setTitle("删除全部节点？")
+                    } else if (i == 3 && items.length == 5) editIPv6();
+                    else new AlertDialog.Builder(this).setTitle("删除全部节点？")
                             .setMessage("仅删除本机保存的配置和加密密钥。")
                             .setNegativeButton("取消",null)
                             .setPositiveButton("删除",(a,b) -> loadNodes(() -> {
@@ -438,6 +443,53 @@ public final class MainActivity extends Activity {
                                 return Collections.emptyList();
                             }, false)).show();
                 }).setNegativeButton("取消",null).show();
+    }
+
+    private void editIPv6() {
+        if (!editable()) return;
+        Profiles.Node current = nodes.get(selected);
+        EditText field = new EditText(this);
+        field.setSingleLine(true);
+        field.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD
+                | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        field.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
+        field.setSaveEnabled(false);
+        field.setHint(current.ipv6Peer.isEmpty() ? "公网 IPv6 地址" : "已设置，输入新地址可替换");
+        FrameLayout box = new FrameLayout(this);
+        box.setPadding(dp(22), dp(12), dp(22), 0);
+        box.addView(field);
+        AlertDialog.Builder builder = new AlertDialog.Builder(this).setTitle("当前节点的 IPv6")
+                .setMessage("仅填写同一台 Hysteria2 服务器的地址。沿用原端口和证书，IPv6 不通时自动尝试原 IPv4。")
+                .setView(box).setNegativeButton("取消", null).setPositiveButton("保存", null);
+        if (!current.ipv6Peer.isEmpty()) builder.setNeutralButton("仅用原 IPv4", (d, i) -> savePeer(current, ""));
+        AlertDialog dialog = builder.create();
+        dialog.getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+        dialog.show();
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+            String address = field.getText().toString().trim();
+            if (address.isEmpty()) {
+                field.setError("请填写 IPv6 地址");
+                return;
+            }
+            try {
+                savePeer(current, address);
+                dialog.dismiss();
+            } catch (IllegalArgumentException invalid) {
+                field.setError("请填写同一服务器的公网 IPv6 地址，不含端口。");
+            }
+        });
+    }
+
+    private void savePeer(Profiles.Node current, String address) {
+        if (!editable() || nodes.get(selected) != current) return;
+        List<Profiles.Node> changed = new ArrayList<>(nodes);
+        changed.set(selected, current.withIPv6Peer(address));
+        message = "";
+        latestReport = lastFailure = null;
+        loadNodes(() -> {
+            vault.save(changed);
+            return Collections.unmodifiableList(changed);
+        }, true);
     }
 
     private String replacementWarning() {
